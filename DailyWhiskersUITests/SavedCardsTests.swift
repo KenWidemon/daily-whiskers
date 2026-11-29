@@ -19,19 +19,59 @@ final class SavedCardsTests: XCTestCase {
         let hierarchy = XCTAttachment(string: app.debugDescription)
         hierarchy.name = name + " accessibility"; hierarchy.lifetime = .keepAlways; add(hierarchy)
     }
+    private func dismissSettingsMenu() {
+        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.7)).tap()
+        assertSettingsDismissed()
+    }
+
+    private func assertSettingsDismissed() {
+        let clearAction = app.buttons["Clear Saved Cards"]
+        let clearAlert = app.alerts["Clear Saved Cards?"]
+        let options = app.buttons["daily-card-options"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            !clearAlert.exists && !clearAction.exists && options.exists
+                && options.isEnabled && options.isHittable
+        }, object: nil)
+        let outcome = XCTWaiter.wait(for: [ready], timeout: 10)
+        if outcome != .completed { capture("Settings did not dismiss or unblock Today Card Options") }
+        XCTAssertEqual(outcome, .completed, "Settings must close and Today Card Options must accept input")
+        XCTAssertTrue(options.isHittable)
+    }
+
+    private func traceSavedCardRemoval(options: XCUIElement, toggle: XCUIElement) {
+        XCTContext.runActivity(named: "Trace Saved Card removal") { activity in
+            options.tap()
+            let start = ProcessInfo.processInfo.systemUptime
+            toggle.tap()
+            let tapReturned = ProcessInfo.processInfo.systemUptime
+            let matched = waitForOptionsValue("Not saved")
+            let waitEnded = ProcessInfo.processInfo.systemUptime
+            let valueAfterWait = options.exists ? String(describing: options.value) : "missing"
+            let trace = XCTAttachment(string: """
+                tap returned after \(tapReturned - start)s
+                waited \(waitEnded - tapReturned)s for Not saved; matched=\(matched)
+                fresh accessibility value after wait: \(valueAfterWait)
+                """)
+            trace.name = "Saved Card removal timing and accessibility value"
+            trace.lifetime = .keepAlways
+            activity.add(trace)
+            XCTAssertTrue(matched, "Expected Not saved after removal; value after wait: \(valueAfterWait)")
+        }
+    }
+
     private func clear() {
         app.buttons["Settings"].tap()
         let clear = app.buttons["Clear Saved Cards"]
         XCTAssertTrue(clear.waitForExistence(timeout: 5))
         guard clear.isEnabled else {
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.7)).tap()
+            dismissSettingsMenu()
             return
         }
         clear.tap()
         XCTAssertTrue(app.alerts["Clear Saved Cards?"].waitForExistence(timeout: 5))
         let confirm = app.alerts["Clear Saved Cards?"].buttons["Clear Saved Cards"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 5)); confirm.tap()
-        XCTAssertTrue(app.buttons["daily-card-options"].waitForExistence(timeout: 5))
+        assertSettingsDismissed()
     }
     func testSaveRelaunchReopenShareRemoveAndConfirmedClear() {
         let save = app.buttons["daily-card-options"]
@@ -84,8 +124,7 @@ final class SavedCardsTests: XCTestCase {
         capture("05 Saved Card Options")
         dismissOptions()
         XCTAssertTrue(waitForOptionsValue("Saved"))
-        options.tap(); toggle.tap()
-        XCTAssertTrue(waitForOptionsValue("Not saved"))
+        traceSavedCardRemoval(options: options, toggle: toggle)
         XCTAssertTrue(app.navigationBars["Card"].waitForExistence(timeout: 5))
         XCTAssertEqual(options.label, "Card Options")
         capture("06 Removed detail remains readable")
@@ -134,7 +173,7 @@ final class SavedCardsTests: XCTestCase {
             XCTAssertTrue(action.waitForExistence(timeout: 5))
             XCTAssertEqual(action.isEnabled, enabled)
             capture(captureName)
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.7)).tap()
+            dismissSettingsMenu()
         }
         checkClear(false, captureName: "Clear disabled when empty")
         app.toggleDailyCardSave()
