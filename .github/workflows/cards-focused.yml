@@ -1,0 +1,75 @@
+name: Focused Saved Cards validation
+
+on:
+  push:
+    branches: [codex/130-cards-focused]
+    paths: [.github/workflows/cards-focused.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  cards:
+    name: Three Saved Cards cases
+    runs-on: macos-26
+    timeout-minutes: 55
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      TESTED_SHA: 53c61fd71886aa2b8cdff4f22707fcaf24e382a1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 53c61fd71886aa2b8cdff4f22707fcaf24e382a1
+          persist-credentials: false
+      - name: Verify checkout and prepare simulator project
+        run: |
+          test "$(git rev-parse HEAD)" = "$TESTED_SHA"
+          mkdir -p build
+          printf 'Tested commit %s\nWorkflow commit %s\nRunner image %s %s\n' "$TESTED_SHA" "$GITHUB_SHA" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" | tee build/provenance.txt >> "$GITHUB_STEP_SUMMARY"
+          bash ci/prepare-app.sh 2>&1 | tee build/prepare.log
+      - name: Resolve locked dependencies without restoring an Actions cache
+        run: |
+          xcodebuild -resolvePackageDependencies -project DailyWhiskers.xcodeproj -scheme DailyWhiskers \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build/resolve.log
+          cmp DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$RUNNER_TEMP/Package.resolved.expected"
+      - name: Run the three selected cases once
+        run: |
+          xcodebuild test -project DailyWhiskers.xcodeproj -scheme DailyWhiskersInteraction -configuration Debug \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution CODE_SIGNING_ALLOWED=NO \
+            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) CI_SMOKE_TESTING' \
+            -only-testing:DailyWhiskersUITests/SavedCardsTests/testClearEligibilityTracksSaveRemovalCancellationAndConfirmedClear \
+            -only-testing:DailyWhiskersUITests/SavedCardsTests/testLargestTextLandscapeSavedCardActionsAndVibe \
+            -only-testing:DailyWhiskersUITests/SavedCardsTests/testSaveRelaunchReopenShareRemoveAndConfirmedClear \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID,arch=arm64" \
+            -derivedDataPath build/SmokeDerivedData -resultBundlePath build/FocusedCards.xcresult \
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 720 -maximum-test-execution-time-allowance 720 \
+            -parallel-testing-enabled NO 2>&1 | tee build/cards.log
+          cmp DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$RUNNER_TEMP/Package.resolved.expected"
+      - name: Summarize available XCTest results
+        if: always()
+        run: |
+          if [[ -d build/FocusedCards.xcresult ]]; then
+            xcrun xcresulttool get test-results summary --path build/FocusedCards.xcresult > build/test-summary.json
+            xcrun xcresulttool get test-results tests --path build/FocusedCards.xcresult > build/test-tree.json
+          fi
+      - name: Preserve run evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: focused-saved-cards-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/FocusedCards.xcresult
+            build/*.log
+            build/toolchain.txt
+            build/provenance.txt
+            build/test-summary.json
+            build/test-tree.json
+          retention-days: 30
+          if-no-files-found: error
+
+defaults:
+  run:
+    shell: bash
