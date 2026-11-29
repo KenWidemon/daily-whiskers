@@ -1,0 +1,73 @@
+name: Isolated SwiftPM cold comparison
+on:
+  push:
+    branches: [codex/129-swiftpm-cold-comparison]
+    paths: [.github/workflows/swiftpm-cold-comparison.yml]
+permissions:
+  contents: read
+jobs:
+  resolve:
+    name: Resolve (${{ matrix.mode }})
+    runs-on: macos-26
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [default, no-repository-cache]
+    env:
+      MODE: ${{ matrix.mode }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Pin checkout, runner and toolchain
+        shell: bash
+        run: |
+          mkdir -p build
+          tested=$(git rev-parse HEAD)
+          test "$tested" = "$GITHUB_SHA"
+          printf 'sha=%s\nrun=%s\nattempt=%s\nmode=%s\nimage=%s %s\n' \
+            "$tested" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$MODE" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" \
+            | tee build/resolve-environment.txt
+          bash ci/prepare-app.sh 2>&1 | tee build/prepare.log
+      - name: Resolve the committed lockfile without restoring an Actions cache
+        shell: bash
+        run: |
+          lock=DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+          path="$RUNNER_TEMP/isolated-source-packages"
+          test ! -e "$path"
+          extra=()
+          case "$MODE" in
+            default) ;;
+            no-repository-cache) extra=(-disablePackageRepositoryCache) ;;
+            *) exit 2 ;;
+          esac
+          cache="$HOME/Library/Caches/org.swift.swiftpm/repositories"
+          list_cache() {
+            if [[ -d "$cache" ]]; then ls -1 "$cache"; else printf '%s\n' '(absent)'; fi
+          }
+          list_cache > build/repository-cache-before.txt
+          shasum -a 256 "$lock" | tee build/lock-before.txt
+          set +e
+          xcodebuild -resolvePackageDependencies -project DailyWhiskers.xcodeproj \
+            -scheme DailyWhiskers -clonedSourcePackagesDirPath "$path" \
+            -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution \
+            CODE_SIGNING_ALLOWED=NO "${extra[@]}" 2>&1 | tee build/resolve.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          printf 'xcodebuild_exit=%s\n' "$rc" | tee build/resolve-status.txt
+          list_cache > build/repository-cache-after.txt
+          shasum -a 256 "$lock" | tee build/lock-after.txt
+          cmp "$lock" "$RUNNER_TEMP/Package.resolved.expected"
+          exit "$rc"
+      - name: Upload resolution evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: swiftpm-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.mode }}
+          path: |
+            build/*.log
+            build/*.txt
+          if-no-files-found: error
+          retention-days: 30
