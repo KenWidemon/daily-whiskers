@@ -1,0 +1,108 @@
+{
+  "schema": 1,
+  "shards": {
+    "cards": [
+      "SavedCardsTests",
+      "SavedCardsLoadStateTests"
+    ],
+    "settings": [
+      "RegressionSmokeTests",
+      "StillnessModeTests"
+    ],
+    "reminders": [
+      "ReminderUITests",
+      "MischievousCardsTests"
+    ]
+  },
+  "classes": {
+    "AuthLayoutTests": [
+      "testGuestCanDismissAndReopenOptionalSignIn",
+      "testLandscapeAccessibilityKeyboardScrolling",
+      "testLandscapeKeyboardScrolling",
+      "testPortraitKeyboardNavigation",
+      "testRegistrationEmptyEmailFocusedFirst",
+      "testRegistrationEmptyEmailWithoutInitialToggle",
+      "testRegistrationLargeTextScrolling",
+      "testRegistrationMaskedRefocusAfterVisibilityToggle",
+      "testRegistrationMaskedRefocusWithoutEmail",
+      "testRegistrationNavigationAndCredentialIsolation",
+      "testRegistrationPasswordPrivacyAndCloseDiscard",
+      "testRegistrationValidationAndVisibility",
+      "testRepeatedLocalValidationErrorIsVisible",
+      "testSignInVisibilityEditingAndLifecycle",
+      "testSignInVisibilityLargeText",
+      "testSwipeDismissalDiscardsSignInAndRegistrationDrafts"
+    ],
+    "BonusCardTests": [
+      "testBonusAndSavedExposeTheApprovedDedicationBelowTheQuote",
+      "testBonusOptionsTouchTarget",
+      "testCardOptionsReviewScreens",
+      "testLargestTextBonusDedicationAndShare",
+      "testLargestTextBonusNavigationAndLandscapeReachability",
+      "testLargestTextBonusOptionsTouchTarget",
+      "testLargestTextTodayOptionsTouchTarget",
+      "testOfflineBonusPersistenceTodayFavoritesShareAndMatchedPreviews",
+      "testRetainedBonusOpensSavesAndSharesWhenTodayArtworkIsUnavailable",
+      "testTodayOptionsTouchTarget"
+    ],
+    "DailyCardSharingTests": [
+      "testAccountSheetKeepsLocalNavigationUsableAcrossReopening",
+      "testActualExportPayloadsForTodayBonusAndSaved",
+      "testDailyCanvasRotationFromLandscape",
+      "testDailyCanvasRotationFromPortrait",
+      "testGuestCanCancelSharingAndShareAgain",
+      "testLongestQuoteExportRetryCancelAndLargerText",
+      "testShareActionAndSheetAtLargestTextInLandscape",
+      "testShareSheetRemainsUsableAcrossRotation"
+    ],
+    "MischievousCardsTests": [
+      "testDefaultOffOrdinaryBonusDoesNotUpgradeAfterOptIn",
+      "testNativeMotionStillnessAndActualSystemReduceMotion",
+      "testShadowRevealOptOutRelaunchSavingSharingAndToday",
+      "testStillnessLiveAndLargestTextPortraitLandscape"
+    ],
+    "RegressionSmokeTests": [
+      "testAccountToolsOpenAndDismiss",
+      "testGuestDailyContentAndRelaunch",
+      "testLocalAuthValidationAndRegistrationNavigation",
+      "testRegistrationEditingAfterBackCloseAndProcessRelaunch",
+      "testSinglePasswordDoneReachesOnlyOfflineBoundary"
+    ],
+    "ReminderUITests": [
+      "testDefaultOffTimeSaveCancelAndRelaunch",
+      "testDeniedTimeEditKeepsEnabledIntentAndExplainsMissingCoverage",
+      "testLargestTextSettingsAndTimeControlsRemainReachable",
+      "testOldReminderDismissesNestedTimeEditorAndColdLaunchOpensToday",
+      "testOldReminderRoutesFromSavedAndBonusToCurrentToday",
+      "testPermissionRevocationRegrantAndExplicitDisable",
+      "testReminderDismissesSavedDetailSystemShareWithoutDeletingCard",
+      "testReminderDismissesStillnessAndPreservesBothSettings"
+    ],
+    "SavedCardsTests": [
+      "testAdaptiveCardAndSavedTilesAcrossWindowSizes",
+      "testAdaptiveCardsInCurrentWindow",
+      "testClearEligibilityTracksSaveRemovalCancellationAndConfirmedClear",
+      "testLargestTextLandscapeSavedCardActionsAndVibe",
+      "testLargestTextPairedGeometryAndOptions",
+      "testLargestTextSavedCardQuoteAndControlsRemainReachable",
+      "testOrdinaryPortraitCardFitsWithoutScrolling",
+      "testSaveRelaunchReopenShareRemoveAndConfirmedClear"
+    ],
+    "SavedCardsLoadStateTests": [
+      "testFailedFirstReadDismissRetryAndLaterRefreshPreserveRows",
+      "testInterruptedAndRepeatedRetryKeepsRecoveryAvailable",
+      "testLargestTextUnavailableRetryRemainsReachable",
+      "testOnlySuccessfulEmptyReadShowsEmptyGuidance"
+    ],
+    "StillnessModeTests": [
+      "testAppPreferenceLiveChangesAndMotionResumption",
+      "testLargestTextSettingInPortraitAndLandscape",
+      "testPersistenceLifecycleCardNavigationAndAuth"
+    ]
+  },
+  "optional": {
+    "DailyCardSharingTests": "Existing opt-in interaction coverage; not selected by the pre-sharding hosted command.",
+    "AuthLayoutTests": "Existing opt-in interaction coverage; not selected by the pre-sharding hosted command.",
+    "BonusCardTests": "Existing opt-in interaction coverage; not selected by the pre-sharding hosted command."
+  }
+}

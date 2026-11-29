@@ -1,0 +1,192 @@
+name: Timeout and sharding rehearsal
+
+on:
+  push:
+    branches: [codex/129-130-integration-rehearsal]
+    paths: [.github/workflows/shard-rehearsal.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: App regression
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CI_PART: unit-release
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record exact checkout and start execution budget
+        run: |
+          tested=$(git rev-parse HEAD)
+          test "$tested" = "$GITHUB_SHA"
+          echo "TESTED_SHA=$tested" >> "$GITHUB_ENV"
+          python3 ci/shard-rehearsal/run-stage.py init-budget 2700
+      - name: Verify toolchain and prepare project
+        id: prepare
+        run: python3 ci/shard-rehearsal/run-stage.py prepare bash ci/prepare-app.sh
+      - name: Restore SwiftPM dependencies
+        id: packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode-26.6-17F113-iphonesimulator-26.5-${{ hashFiles('DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-v2
+      - name: Report cache state
+        env:
+          CACHE_HIT: ${{ steps.packages.outputs.cache-hit }}
+        run: printf 'SwiftPM cache hit = %s\n' "${CACHE_HIT:-false}" | tee build/cache-status.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Resolve locked dependencies
+        id: resolve
+        run: python3 ci/shard-rehearsal/run-stage.py resolve bash ci/shard-rehearsal/test-app.sh resolve
+      - name: Debug unit tests
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: python3 ci/shard-rehearsal/run-stage.py unit bash ci/shard-rehearsal/test-app.sh unit
+      - name: Unsigned Release simulator build
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: python3 ci/shard-rehearsal/run-stage.py release bash ci/shard-rehearsal/test-app.sh release
+      - name: Verify test-result evidence
+        if: always()
+        run: python3 ci/shard-rehearsal/results.py collect
+      - name: Upload test results and build logs
+        id: artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ios-test-results-${{ env.SOURCE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.CI_PART }}
+          path: |
+            build/TestResults.xcresult
+            build/SmokeResults-*.xcresult
+            build/*.log
+            build/*-status.json
+            build/*-results.json
+            build/ui-test-tree.json
+            build/ui-selectors.txt
+            build/results.json
+            build/toolchain.txt
+            build/job-budget.json
+            build/cache-status.txt
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload aggregate evidence manifest
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ios-evidence-${{ env.SOURCE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.CI_PART }}
+          path: build/results.json
+          retention-days: 30
+          if-no-files-found: error
+      - name: Publish app evidence summary
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.artifacts.outputs.artifact-url }}
+          APP_JOB_STATUS: ${{ job.status }}
+        run: python3 ci/shard-rehearsal/results.py render
+
+  ui-shards:
+    name: UI shard (${{ matrix.shard }})
+    runs-on: macos-26
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [cards, settings, reminders]
+    env:
+      CI_PART: ${{ matrix.shard }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record exact checkout and start execution budget
+        run: |
+          tested=$(git rev-parse HEAD)
+          test "$tested" = "$GITHUB_SHA"
+          echo "TESTED_SHA=$tested" >> "$GITHUB_ENV"
+          python3 ci/shard-rehearsal/run-stage.py init-budget 3000
+      - name: Verify toolchain and prepare project
+        id: prepare
+        run: python3 ci/shard-rehearsal/run-stage.py prepare bash ci/prepare-app.sh
+      - name: Restore SwiftPM dependencies
+        id: packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode-26.6-17F113-iphonesimulator-26.5-${{ hashFiles('DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-v2
+      - name: Report cache state
+        env:
+          CACHE_HIT: ${{ steps.packages.outputs.cache-hit }}
+        run: printf 'SwiftPM cache hit = %s\n' "${CACHE_HIT:-false}" | tee build/cache-status.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Resolve locked dependencies
+        id: resolve
+        run: python3 ci/shard-rehearsal/run-stage.py resolve bash ci/shard-rehearsal/test-app.sh resolve
+      - name: Offline UI shard
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
+        run: python3 ci/shard-rehearsal/run-stage.py ui bash ci/shard-rehearsal/test-app.sh ui
+      - name: Verify test-result evidence
+        if: always()
+        run: python3 ci/shard-rehearsal/results.py collect
+      - name: Upload test results and build logs
+        id: artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ios-test-results-${{ env.SOURCE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.CI_PART }}
+          path: |
+            build/TestResults.xcresult
+            build/SmokeResults-*.xcresult
+            build/*.log
+            build/*-status.json
+            build/*-results.json
+            build/ui-test-tree.json
+            build/ui-selectors.txt
+            build/results.json
+            build/toolchain.txt
+            build/job-budget.json
+            build/cache-status.txt
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload aggregate evidence manifest
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ios-evidence-${{ env.SOURCE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.CI_PART }}
+          path: build/results.json
+          retention-days: 30
+          if-no-files-found: error
+      - name: Publish app evidence summary
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.artifacts.outputs.artifact-url }}
+          APP_JOB_STATUS: ${{ job.status }}
+        run: python3 ci/shard-rehearsal/results.py render
+
+  gate:
+    name: Rehearsal evidence gate
+    needs: [build-and-test, ui-shards]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download same-attempt evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ios-evidence-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: build/evidence
+      - name: Require successful jobs and complete evidence
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          export TESTED_SHA="$(git rev-parse HEAD)"
+          python3 ci/shard-rehearsal/gate.py | tee -a "$GITHUB_STEP_SUMMARY"
