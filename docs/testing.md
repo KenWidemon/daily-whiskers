@@ -83,7 +83,12 @@ cleanup-pending persistence through denied hidden queues, ineffective removal,
 repeat refresh/restart, authorized cleanup, and sampled authorization races.
 Test migrated OFF with retired/exposure-only history and `clearDelivered=false`,
 including owned delivered IDs; ON must also reject retired delivered IDs during
-cleanup verification. Missing/null legacy state must not imply never-scheduled.
+cleanup verification. Advance the date with an original delivered alert retained
+and a future request missing. On reopen, verify actual additions at the new
+horizon end, preserved exposure for missing dates, and no replay on repeat
+refresh. Compare with the same queue after dismissing the alert. Explicit OFF
+cleanup must still block refill while any owned alert remains. Missing/null
+legacy state must not imply never-scheduled.
 Test failures before and after the clearing save commits, preserving unrelated
 notifications, exposures and no-replay behavior. v3 journals must be rejected by
 the frozen v1/v2 reader. Check warning wording for saved ON/OFF and both denied

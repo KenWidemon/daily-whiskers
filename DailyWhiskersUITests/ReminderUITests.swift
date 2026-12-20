@@ -91,6 +91,9 @@ final class ReminderUITests: XCTestCase {
         let toggle = app.switches["reminder-enabled"]
         tapToggle(toggle); waitValue(toggle, "1"); waitEnabled(toggle)
         XCTAssertEqual(app.staticTexts["reminder-permission"].label, "Notifications allowed.")
+        let coverage = app.staticTexts["reminder-coverage-status"]
+        reveal(coverage)
+        XCTAssertTrue(coverage.label.contains("upcoming reminders are confirmed. The latest is scheduled for"))
         let revoke = app.buttons["sheet-reminder-test-revoke"]
         reveal(revoke); revoke.tap()
         let blocked = app.staticTexts["reminder-permission"]
