@@ -1,0 +1,255 @@
+name: DW129 deliberate negative controls
+on:
+  push:
+    branches: [codex/129-evidence-20261222]
+    paths: [.github/workflows/129-evidence-20261222.yml]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 0abfb35208ebe053febe13978e1b3a8ccfe2a4b9
+
+jobs:
+  classify:
+    name: Classify changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0abfb35208ebe053febe13978e1b3a8ccfe2a4b9
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify changes (unknown means full validation)
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 ci/policy.py classify
+
+  checks:
+    name: Documentation and CI policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0abfb35208ebe053febe13978e1b3a8ccfe2a4b9
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.12.0'
+          package-manager-cache: false
+      - name: Lint workflows
+        run: |
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          mapfile -d '' workflows < <(find .github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) -print0)
+          "$RUNNER_TEMP/actionlint" -shellcheck= "${workflows[@]}"
+      - name: Test classification and gate policy
+        run: python3 -m unittest discover -s ci -p 'test_*.py' -v
+      - name: Install locked documentation tools
+        run: npm ci --ignore-scripts --prefix ci/checks
+      - name: Test documentation checker
+        run: npm test --prefix ci/checks
+      - name: Check Markdown format and local links
+        run: npm run check --prefix ci/checks
+
+
+  build-and-test:
+    name: Expected failure (${{ matrix.probe }})
+    needs: classify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/129-evidence-20261222'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - probe: xctest
+            os: macos-26
+            minutes: 45
+            allowance: 2100
+          - probe: budget
+            os: ubuntu-24.04
+            minutes: 8
+            allowance: 20
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.minutes }}
+    env:
+      CI_SHARD_ID: ${{ matrix.probe }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          ref: 0abfb35208ebe053febe13978e1b3a8ccfe2a4b9
+          persist-credentials: false
+      - name: Verify candidate checkout
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "TESTED_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
+      - name: Stage synthetic controls in the disposable runner only
+        if: matrix.probe == 'xctest'
+        run: |
+          set -euo pipefail
+          cat > DailyWhiskersUITests/DW129TimeoutProbeTests.swift <<'SWIFT'
+          import Foundation
+          import XCTest
+
+          final class DW129TimeoutProbeTests: XCTestCase {
+              func testAValidSlowControl() {
+                  let start = ProcessInfo.processInfo.systemUptime
+                  Thread.sleep(forTimeInterval: 65)
+                  XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - start, 64)
+              }
+
+              func testZDeliberateExecutionTimeout() {
+                  executionTimeAllowance = 1200
+                  Thread.sleep(forTimeInterval: 1000)
+                  XCTFail("PROBE_OVERRAN_WITHOUT_XCTEST_TIMEOUT")
+              }
+          }
+          SWIFT
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          path = Path("ci/test-app.sh")
+          original = path.read_text()
+          pattern = r"(?m)^      -only-testing:DailyWhiskersUITests/\w+ [\\]\n"
+          matches = list(re.finditer(pattern, original))
+          assert len(matches) == 6 and all(a.end() == b.start() for a, b in zip(matches, matches[1:]))
+          replacement = "      -only-testing:DailyWhiskersUITests/DW129TimeoutProbeTests " + chr(92) + "\n"
+          focused = original[:matches[0].start()] + replacement + original[matches[-1].end():]
+          ui = focused.split('  ui)', 1)[1].split('  release)', 1)[0]
+          assert all(ui.count(s) == 1 for s in (
+              "-test-timeouts-enabled YES", "-default-test-execution-time-allowance 720",
+              "-maximum-test-execution-time-allowance 720", "-parallel-testing-enabled NO"))
+          path.write_text(focused)
+          PY
+          git diff -- ci/test-app.sh
+
+      - name: Initialize one job budget
+        run: python3 ci/run-stage.py init-budget ${{ matrix.allowance }}
+      - name: Prepare pinned toolchain
+        if: matrix.probe == 'xctest'
+        run: python3 ci/run-stage.py prepare bash ci/prepare-app.sh
+      - name: Resolve locked dependencies
+        if: matrix.probe == 'xctest'
+        run: python3 ci/run-stage.py resolve bash ci/test-app.sh resolve
+      - name: XCTest must stop the synthetic hang
+        if: matrix.probe == 'xctest'
+        run: python3 ci/run-stage.py ui bash ci/test-app.sh ui
+      - name: Budget must reject a graceful zero exit
+        if: matrix.probe == 'budget'
+        run: |
+          python3 ci/run-stage.py ui python3 -u -c '
+          import signal, time, sys
+          def stop(*args):
+              print("TERM received, finalizing fixture")
+              sys.exit(0)
+          signal.signal(signal.SIGTERM, stop)
+          print("deliberate budget overrun")
+          time.sleep(180)'
+      - name: Exhausted budget must refuse a later command
+        if: ${{ !cancelled() && matrix.probe == 'budget' }}
+        run: python3 ci/run-stage.py release touch build/unexpected-launch
+      - name: Reject incomplete or failed evidence
+        if: always()
+        timeout-minutes: 2
+        run: python3 ci/results.py collect
+      - name: Verify original outcomes
+        if: always()
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          root = Path("build")
+          status = json.loads((root / "ui-status.json").read_text())
+          data = json.loads((root / "results.json").read_text())
+          assert data["verified"] is False and not data["errors"]
+          stage = data["stages"]["ui"]
+          assert stage["run_id"] == os.environ["GITHUB_RUN_ID"]
+          assert stage["run_attempt"] == os.environ["GITHUB_RUN_ATTEMPT"]
+          assert stage["source_sha"] == stage["tested_sha"] == os.environ["SOURCE_SHA"]
+          assert stage["shard"] == os.environ["CI_SHARD_ID"]
+          log = (root / "ui.log").read_text(errors="replace")
+          if stage["shard"] == "xctest":
+              assert status["status"] == "failure" and status["command_exit_code"] == status["exit_code"] == 65
+              case = re.search(r"Test Case .*DW129TimeoutProbeTests testAValidSlowControl.* passed \(([\d.]+) seconds\)", log)
+              assert case and 64 <= float(case[1]) < 720
+              assert "PROBE_OVERRAN_WITHOUT_XCTEST_TIMEOUT" not in log
+              tests = stage["tests"]
+              assert [tests[k] for k in ("totalTestCount", "passedTests", "failedTests", "skippedTests", "expectedFailures")] == [2,1,1,0,0]
+              assert tests["execution_timeouts"] == ["DW129TimeoutProbeTests/testZDeliberateExecutionTimeout()"]
+              raw = json.loads((root / "ui-results.json").read_text())
+              assert "execution time allowance of 12 minutes" in raw["testFailures"][0]["failureText"]
+              assert Path("DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved").read_bytes() == (Path(os.environ["RUNNER_TEMP"]) / "Package.resolved.expected").read_bytes()
+              print("Verified XCTest slow pass",case[1],"and named 12-minute failure, exits 65/65")
+          else:
+              assert status["status"] == "timed_out" and status["command_exit_code"] == 0 and status["exit_code"] == 124
+              assert "TERM received, finalizing fixture" in log
+              release = data["stages"]["release"]
+              assert release["status"] == "timed_out" and release["exit_code"] == 124
+              assert "command_exit_code" not in release and not (root / "unexpected-launch").exists()
+              assert release["monotonic_deadline"] == stage["monotonic_deadline"]
+              print("Verified budget exit 124, command exit zero and later stage refusal")
+          PY
+      - name: Upload test results and build logs
+        id: artifacts
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dw129-${{ matrix.probe }}-${{ github.run_attempt }}
+          path: |
+            build/TestResults.xcresult
+            build/SmokeResults.xcresult
+            build/*.log
+            build/*-status.json
+            build/job-budget.json
+            build/*-results.json
+            build/results.json
+            build/toolchain.txt
+          retention-days: 30
+          if-no-files-found: error
+      - name: Publish app evidence summary
+        if: always()
+        timeout-minutes: 1
+        env:
+          ARTIFACT_URL: ${{ steps.artifacts.outputs.artifact-url }}
+          APP_JOB_STATUS: ${{ job.status }}
+        run: python3 ci/results.py render
+
+  gate:
+    name: Reject negative control jobs
+    needs: [classify, checks, build-and-test]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0abfb35208ebe053febe13978e1b3a8ccfe2a4b9
+          persist-credentials: false
+      - name: Require every applicable result
+        if: ${{ !cancelled() }}
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 ci/policy.py gate
+      - name: Reject cancelled workflow
+        if: cancelled()
+        run: exit 1
+      - name: Publish overall run summary
+        if: always()
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          export TESTED_SHA="$(git rev-parse HEAD)"
+          python3 ci/results.py gate
