@@ -1,0 +1,405 @@
+name: DW129 focused simulator latency
+on:
+  push:
+    branches: [codex/129-latency-20261222]
+    paths: [.github/workflows/129-latency-20261222.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    name: Two unchanged UI methods and simulator traces
+    if: github.repository == 'KenWidemon/daily-whiskers' && github.ref == 'refs/heads/codex/129-latency-20261222' && github.event.before == 'e7d27a20d78466085b2bbbc81c915ed70ccc38ab'
+    runs-on: macos-26
+    timeout-minutes: 115
+    env:
+      CI_SHARD_ID: serial
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      SOURCE_SHA: e7d27a20d78466085b2bbbc81c915ed70ccc38ab
+      TESTED_SHA: e7d27a20d78466085b2bbbc81c915ed70ccc38ab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          ref: e7d27a20d78466085b2bbbc81c915ed70ccc38ab
+          persist-credentials: false
+      - name: Pin merged checkout, UI tests and original command
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = 93a7e5aa803315fbf49bd61d93e4cdfdf3213e1f
+          cat > "$RUNNER_TEMP/hashes" <<'HASH'
+          ef2c284d060e4cc89bb0176402945bda1eec74244e136cb337287f09be6de0a6  ci/test-app.sh
+          1e24f49b7bed18f923a4691ba45074bb5c172008a76b74facff2b48669919636  DailyWhiskersUITests/ReminderUITests.swift
+          bfbd8e8e3155a7e20b3c021fb9c64111db480cff61ebdd65e6483eb563de5bec  DailyWhiskersUITests/MischievousCardsTests.swift
+          HASH
+          shasum -a 256 -c "$RUNNER_TEMP/hashes"
+          python3 ci/run-stage.py init-budget 6000
+          mkdir -p build/focus
+          echo "Testing $SOURCE_SHA on diagnostic controller $GITHUB_SHA"
+      - name: Prepare the repository toolchain and simulator
+        timeout-minutes: 15
+        run: python3 ci/run-stage.py prepare bash ci/prepare-app.sh
+      - name: Restore the pinned SwiftPM cache without saving
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        timeout-minutes: 5
+        with:
+          path: build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode-26.6-17F113-iphonesimulator-26.5-${{ hashFiles('DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-v2
+      - name: Resolve the locked packages
+        timeout-minutes: 15
+        run: python3 ci/run-stage.py resolve bash ci/test-app.sh resolve
+      - name: Prepare temporary selector and scoped stack collector
+        run: |
+          set -euo pipefail
+          umask 077
+          shasum -a 256 -c "$RUNNER_TEMP/hashes"
+          git diff --exit-code HEAD -- DailyWhiskersUITests ci DailyWhiskers
+          cat > "$RUNNER_TEMP/select.sh" <<'SELECT'
+          set -euo pipefail
+          xcodebuild() {
+            test "$1" = test
+            local arg total=0
+            local -a args
+            args=()
+            printf '%s\n' "$@" > "$RUNNER_TEMP/ci-command.txt"
+            for arg in "$@"; do
+              case "$arg" in
+                -only-testing:DailyWhiskersUITests/*)
+                  if [ "$total" -eq 0 ]; then
+                    args+=("-only-testing:DailyWhiskersUITests/MischievousCardsTests/testNativeMotionStillnessAndActualSystemReduceMotion" "-only-testing:DailyWhiskersUITests/ReminderUITests/testReminderDismissesSavedDetailSystemShareWithoutDeletingCard")
+                  fi
+                  total=$((total+1)) ;;
+                *) args+=("$arg") ;;
+              esac
+            done
+            test "$total" -eq 6 || return 2
+            printf '%s\n' "${args[@]}" > "$RUNNER_TEMP/focused-command.txt"
+            command xcodebuild "${args[@]}"
+          }
+          source ci/test-app.sh ui
+          SELECT
+          cat > "$RUNNER_TEMP/observe.py" <<'OBSERVE'
+          import concurrent.futures, json, os, re, signal, subprocess as sp, sys, tempfile, threading, time
+          from pathlib import Path
+
+          # Only designated simulator services can be sampled. Raw samples never leave runner temp.
+          roles = ('testmanagerd', 'SpringBoard', 'DailyWhiskers', 'SharingUIService')
+          events = Path('build/focus/events.jsonl')
+          guard = threading.Lock()
+          seen = {}
+          armed = {}
+          taken = set()
+          pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+          started = time.monotonic()
+          predicate = ('process == "SpringBoard" OR process == "SharingUIService" OR '
+                       '(process == "testmanagerd" AND (eventMessage CONTAINS[c] "screenshot" OR '
+                       'eventMessage CONTAINS[c] "Got system UI orientation")) OR '
+                       '(process == "DailyWhiskers" AND (eventMessage CONTAINS[c] "UIAVC:" OR '
+                       'eventMessage CONTAINS[c] "MT did not respond" OR eventMessage CONTAINS[c] "got onto MT too late" OR '
+                       'eventMessage CONTAINS[c] "captured accessibility snapshot data in" OR '
+                       'eventMessage CONTAINS[c] "kAXErrorServerNotFound")) OR '
+                       '(subsystem == "com.apple.Accessibility" AND eventMessage CONTAINS[c] "Loading PDFKit")')
+
+          def emit(tag, **info):
+              row = dict(tag=tag, relative=round(time.monotonic()-started,3), utc=round(time.time(),3), **info)
+              with guard:
+                  with events.open('a') as f:
+                      f.write(json.dumps(row)+'\n')
+
+          def symbols(raw):
+              # Allow only module and symbol tokens from call graph frames, no headers, paths or addresses.
+              main, other = [], []
+              section = False
+              for line in raw.splitlines():
+                  if line.strip().startswith('Call graph:'):
+                      section = True
+                      continue
+                  if not section:continue
+                  if line.startswith(('Total number','Sort by','Binary Images:')):break
+                  if re.search(r'\bThread[_ ]',line):
+                      section = 'main' if 'main-thread' in line or 'Main Thread' in line else 'other'
+                      continue
+                  m=re.search(r'\b(\d+)\s+(.+?)\s+\(in ([A-Za-z0-9_+.-]{1,80})\)',line)
+                  if not m:continue
+                  n,sym,mod=m.groups()
+                  if not re.fullmatch(r'[a-zA-Z0-9_ +:.$<>()\[\],~?*-]{1,190}',sym) or '0x' in sym or '0x' in mod:continue
+                  frame=[int(n),mod,sym.strip()]
+                  if section=='main':
+                      if len(main)<96:main.append(frame)
+                  elif len(other)<60 and re.search(r'AX|Accessibility|PDF|XCT|[sS]creenshot|[sS]napshot|[oO]rientation|[dD]isplay|[Dd]ismiss|[dD]lopen|mach_msg|semaphore_wait',mod+' '+sym):
+                      other.append(frame)
+              return dict(main=main,related=other)
+
+          def capture(reason, role, pid):
+              if role not in roles or not isinstance(pid,int) or pid<2:return
+              try:
+                  # PID originated in this destination's log stream. Recheck identity just before sampling.
+                  name=sp.check_output(['ps','-p',str(pid),'-o','comm='],text=True,timeout=3,stderr=sp.DEVNULL).strip()
+                  if Path(name).name!=role or seen.get(role)!=pid:
+                      emit('identity_changed',reason=reason,role=role)
+                      return
+                  with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
+                      dest=Path(tmp)/'profile.txt'
+                      emit('sample_started',reason=reason,role=role)
+                      r=sp.run(['/usr/bin/sample',str(pid),'1','10','-file',str(dest)],capture_output=True,timeout=10)
+                      frames=symbols(dest.read_text(errors='replace')) if dest.is_file() else dict(main=[],related=[])
+                      emit('profile',reason=reason,role=role,exit=r.returncode,**frames)
+              except Exception as err:
+                  emit('sample_error',reason=reason,role=role,error=type(err).__name__)
+
+          def arm(kind, actors, seconds):
+              armed[kind]=(time.monotonic(),actors,seconds)
+
+          def tick(now):
+              for kind,(start,actors,delays) in list(armed.items()):
+                  for delay in delays:
+                      key=kind+'-'+str(delay)
+                      if now-start<delay or key in taken:continue
+                      taken.add(key)
+                      active={a:seen[a] for a in actors if a in seen}
+                      emit('trigger',reason=key,roles=list(active))
+                      for name,pid in active.items():pool.submit(capture,key,name,pid)
+
+          def handle(line):
+              m=re.match(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.]\d+)\s+\S+\s+(\w+)\[(\d+):([a-fA-F0-9]+)\]\s+(.*)$',line)
+              if not m:return
+              stamp,role,pid,tid,msg=m.groups()
+              if role not in roles:return
+              seen[role]=int(pid)
+              def mark(tag,**fields):emit(tag,role=role,time=stamp,**fields)
+              if role=='testmanagerd':
+                  if 'Requesting screenshot.' in msg:
+                      mark('request')
+                      arm('screen',('testmanagerd','SpringBoard','DailyWhiskers'),(3,12))
+                  elif 'Got system UI orientation' in msg:mark('orientation')
+                  elif 'Preparing screenshot for request' in msg:
+                      mark('prepare')
+                      armed.pop('screen',None)
+                  elif 'Converting image for request' in msg:mark('convert')
+              if role=='DailyWhiskers':
+                  if 'UIAVC: view did appear' in msg:
+                      mark('appeared')
+                      # Brief control during the existing five-second synthetic event delay.
+                      arm('baseline',('DailyWhiskers','testmanagerd'),(1,))
+                      arm('sheet',('DailyWhiskers','SharingUIService','testmanagerd'),(10,22))
+                  elif 'UIAVC: view will disappear' in msg:
+                      mark('will_disappear')
+                      armed.pop('baseline',None)
+                      armed.pop('sheet',None)
+                      arm('dismiss',('DailyWhiskers','SharingUIService','testmanagerd'),(3,12))
+                  elif 'UIAVC: view did disappear' in msg:
+                      mark('did_disappear')
+                      for key in ('baseline','sheet','dismiss'):armed.pop(key,None)
+                  elif 'MT did not respond' in msg or 'got onto MT too late' in msg:mark('late_main')
+                  elif 'kAXErrorServerNotFound' in msg:mark('ax_server_not_found')
+                  slow=re.search(r'Captured accessibility snapshot data in ([\d.]+)s',msg)
+                  if slow:mark('snapshot',seconds=float(slow[1]))
+              if 'Loading PDFKit' in msg:mark('pdf_marker')
+
+          def observe(monitor):
+              try:
+                  for line in monitor.stdout:handle(line)
+              except Exception as err:
+                  emit('stream_error',error=type(err).__name__)
+
+          def run():
+              env=os.environ
+              Path('build/focus').mkdir(exist_ok=True)
+              destination=env['SIMULATOR_ID']
+              assert re.fullmatch(r'[A-F0-9-]{36}',destination)
+              stream=sp.Popen(['xcrun','simctl','spawn',destination,'log','stream','--style','compact','--level','debug','--predicate',predicate],
+                              stdout=sp.PIPE,stderr=sp.DEVNULL,text=True,errors='replace',start_new_session=True)
+              reader=threading.Thread(target=observe,args=(stream,),daemon=True)
+              reader.start()
+              emit('monitor_started')
+              try:
+                  with open(Path(env['RUNNER_TEMP'])/'ui-console.log','wb') as f:
+                      cmd=[sys.executable,'ci/run-stage.py','ui','bash',str(Path(env['RUNNER_TEMP'])/'select.sh')]
+                      ui=sp.Popen(cmd,stdout=f,stderr=sp.STDOUT)
+                      case=None
+                      pending=False
+                      trace=Path('build/ui.log')
+                      # Secondary trigger from the XCTest stream also covers a delayed final AX query.
+                      cursor=0
+                      while ui.poll() is None:
+                          if trace.is_file():
+                              with trace.open('rb') as log:
+                                  log.seek(cursor)
+                                  for data in log:
+                                      if not data.endswith(b'\n'):break
+                                      cursor+=len(data)
+                                      if b'Test Case ' in data and b' started.' in data:
+                                          case='share' if b'testReminderDismissesSavedDetail' in data else 'screen'
+                                          emit('method_started',method=case)
+                                      if case=='share' and b'Waiting 15.0s for "ActivityListView" Other to not exist' in data and not pending:
+                                          pending=True
+                                          arm('absence',('DailyWhiskers','SharingUIService','testmanagerd'),(8,20))
+                                      if pending and (b'Waiting 10.0s for "card-menu"' in data or b'XCTAssertTrue failed' in data or b'Tear Down' in data):
+                                          armed.pop('absence',None)
+                          tick(time.monotonic())
+                          time.sleep(.15)
+                      emit('ui_exit',code=ui.returncode,stream_alive=stream.poll() is None)
+                      return ui.returncode
+              finally:
+                  if stream.poll() is None:
+                      try:os.killpg(stream.pid,signal.SIGINT)
+                      except ProcessLookupError:pass
+                      try:stream.wait(timeout=5)
+                      except sp.TimeoutExpired:stream.terminate()
+                  reader.join(2)
+                  pool.shutdown(wait=True)
+
+          if __name__=='__main__':sys.exit(run())
+          OBSERVE
+          cat > "$RUNNER_TEMP/audit.py" <<'AUDIT'
+          from collections import Counter
+          from datetime import datetime
+          from pathlib import Path
+          import json, os, re, subprocess as sp, sys, tempfile
+          B=Path('build')
+          F=B/'focus'
+          tmp=Path(os.environ['RUNNER_TEMP'])
+          expected=['MischievousCardsTests/testNativeMotionStillnessAndActualSystemReduceMotion','ReminderUITests/testReminderDismissesSavedDetailSystemShareWithoutDeletingCard']
+          def read(p):return json.loads(p.read_text())
+          def walk(n):
+              if n.get('nodeType')=='Test Case':yield n
+              for c in n.get('children',[]):yield from walk(c)
+          def xc(what):
+              return json.loads(sp.check_output(['xcrun','xcresulttool','get','test-results',what,'--path',str(B/'SmokeResults.xcresult')],timeout=45))
+          def elapsed(a,b):
+              return round((datetime.fromisoformat(b)-datetime.fromisoformat(a)).total_seconds(),3)
+          def main():
+              F.mkdir(parents=True,exist_ok=True)
+              budget=read(B/'job-budget.json')
+              assert budget['source_sha']==budget['tested_sha']==os.environ['SOURCE_SHA']
+              assert budget['run_id']==os.environ['GITHUB_RUN_ID'] and budget['run_attempt']==os.environ['GITHUB_RUN_ATTEMPT']
+              assert budget['execution_seconds']==6000 and budget['shard']=='serial'
+              print('Exact checkout',budget['tested_sha'],'workflow',os.environ['GITHUB_SHA'],'run',budget['run_id'],'attempt',budget['run_attempt'])
+              stage=read(B/'ui-status.json')
+              print('Stage and command',stage['status'],stage['exit_code'],stage.get('command_exit_code'))
+              assert all(stage[k]==budget[k] for k in ('source_sha','tested_sha','run_id','run_attempt','job','shard','monotonic_deadline'))
+              orig,args=[(tmp/p).read_text().splitlines() for p in ('ci-command.txt','focused-command.txt')]
+              assert [a for a in orig if not a.startswith('-only-testing:')]==[a for a in args if not a.startswith('-only-testing:')]
+              assert [a for a in args if a.startswith('-only-testing:')]==['-only-testing:DailyWhiskersUITests/'+s for s in expected]
+              for key,value in [('-parallel-testing-enabled','NO'),('-test-timeouts-enabled','YES'),('-default-test-execution-time-allowance','720'),('-maximum-test-execution-time-allowance','720'),('-destination','platform=iOS Simulator,id='+os.environ['SIMULATOR_ID']+',arch=arm64')]:
+                  assert args.count(key)==1 and args[args.index(key)+1]==value
+              assert not any(x in args for x in ['-retry-tests-on-failure','-test-iterations'])
+              print('Only selection changed. Two methods, serial, 720s default and max, no retry.')
+              summary=xc('summary')
+              tests=xc('tests')
+              d,=tests['devices']
+              print('Device',d['modelName'],d['osVersion'],d.get('osBuildNumber'),d['architecture'])
+              assert d['modelName']=='iPhone 17 Pro' and d['osVersion']=='26.4.1' and d['architecture']=='arm64' and d['deviceId']==os.environ['SIMULATOR_ID']
+              rows=[(n['nodeIdentifier'],n.get('result'),round(n.get('durationInSeconds',-1),3)) for t in tests['testNodes'] for n in walk(t)]
+              for r in rows:print('Observed',*r)
+              counts={k:summary[k] for k in ['totalTestCount','passedTests','failedTests','skippedTests','expectedFailures']}
+              print('Counts',json.dumps(counts))
+              records=[json.loads(t) for t in (F/'events.jsonl').read_text().splitlines()]
+              by=Counter(x['tag'] for x in records)
+              print('Observation counts',dict(by))
+              times={}
+              durations=[]
+              profiles=[]
+              for x in records:
+                  k=x['tag']
+                  if k in ('request','appeared','will_disappear'):times[k]=x['time']
+                  if k in ('orientation','prepare') and 'request' in times:
+                      delta=elapsed(times['request'],x['time'])
+                      if k=='prepare':durations.append(delta)
+                      if delta>=1:print('Delayed screenshot',k,x['time'],delta)
+                  if k=='did_disappear' and 'will_disappear' in times:
+                      print('Dismissal',times['will_disappear'],x['time'],elapsed(times['will_disappear'],x['time']))
+                  if k in ('late_main','trigger','sample_error','stream_error','identity_changed','pdf_marker','ui_exit','method_started','appeared','will_disappear','did_disappear'):
+                      print('Event',json.dumps(x))
+                  if k=='profile':
+                      print('Sample',x['reason'],x['role'],x['exit'],len(x['main']),len(x['related']))
+                      print('Main frames',json.dumps(x['main'][:48]))
+                      print('Related frames',json.dumps(x['related'][:24]))
+                      profiles.append(x)
+              print('Max request to prepare',max(durations,default=None),'max AX snapshot',max((x['seconds'] for x in records if x['tag']=='snapshot'),default=None))
+              proof=dict(source=budget['tested_sha'],controller=os.environ['GITHUB_SHA'],run=budget['run_id'],attempt=budget['run_attempt'],full_gate=False,rows=rows,counts=counts,observations=by,request_to_prepare=durations)
+              # Correlate the first request after the verified system state and the native absence activity.
+              try:
+                  with tempfile.TemporaryDirectory(dir=tmp) as td:
+                      logdir=Path(td)/'diagnostics'
+                      sp.run(['xcrun','xcresulttool','export','diagnostics','--path',str(B/'SmokeResults.xcresult'),'--output-path',str(logdir)],check=True,timeout=120,stdout=sp.DEVNULL)
+                      files=sorted(logdir.rglob('Session-DailyWhiskersUI*.log'))
+                      found=[]
+                      flag=0
+                      for file in files:
+                          for line in file.open(errors='replace'):
+                              if 'DailyWhiskersUITests-Runner[' not in line or not re.match(r'^\d\d:\d\d:\d\d\.\d\d\d ',line):continue
+                              t=line[:12]
+                              if 'started activity' in line and 'System Reduce Motion: On' in line and 'ci-stillness-system' in line and flag==0:
+                                  found.append([t,'system on check'])
+                                  flag=1
+                              elif flag==1 and 'entering wait loop' in line and 'requesting screenshot' in line:
+                                  flag=2
+                                  found.append([t,'screenshot begin'])
+                              elif flag==2 and 'cleaning up requesting screenshot' in line:
+                                  flag=3
+                                  found.append([t,'screenshot end'])
+                              elif 'Waiting 15.0s for "ActivityListView" Other to not exist' in line:
+                                  if 'started activity' in line:found.append([t,'absence begin'])
+                                  if 'finished activity' in line:found.append([t,'absence end'])
+                      print('XCTest markers',found)
+                      proof['markers']=found
+              except Exception as error:print('Session export unavailable',type(error).__name__)
+              (F/'proof.json').write_text(json.dumps(proof,indent=2))
+              assert Counter(r[0] for r in rows)==Counter(s+'()' for s in expected)
+              assert all(r[1]=='Passed' and r[2]>0 for r in rows) and list(counts.values())==[2,2,0,0,0]
+              assert stage['status']=='success' and stage['exit_code']==stage['command_exit_code']==0
+              assert by['request'] and by['prepare'] and by['appeared'] and by['did_disappear'] and not by['stream_error']
+              assert any(x['exit']==0 and (x['main'] or x['related']) for x in profiles), 'No usable diagnostic sample'
+              print('Both selected tests and focused diagnostics verified. No full-suite verdict.')
+          if __name__=='__main__':main()
+          AUDIT
+          bash -n "$RUNNER_TEMP/select.sh"
+          python3 -m py_compile "$RUNNER_TEMP/observe.py" "$RUNNER_TEMP/audit.py"
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+        timeout-minutes: 5
+      - name: Run exactly two methods with the original XCTest limits
+        id: focused
+        timeout-minutes: 40
+        run: python3 -u "$RUNNER_TEMP/observe.py"
+      - name: Verify the selected inventory, exits and stack evidence
+        if: always() && steps.focused.outcome != 'skipped'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c "$RUNNER_TEMP/hashes"
+          git diff --exit-code HEAD -- DailyWhiskersUITests ci DailyWhiskers
+          python3 -u "$RUNNER_TEMP/audit.py"
+      - name: Check that focused evidence cannot qualify the full gate
+        if: always() && steps.focused.outcome != 'skipped'
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          status=0
+          python3 ci/results.py collect || status=$?
+          test "$status" -eq 1
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          data=json.loads(Path('build/results.json').read_text())
+          assert not data['verified'] and not data['errors']
+          assert data['stages']['unit']['status']==data['stages']['release']['status']=='not run'
+          print('Full evidence rejected with exit 1 as expected for focused selection.')
+          PY
+      - name: Retain synthetic XCTest evidence and filtered diagnostic frames
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dw129-focused-e7d27a2
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            build/focus/
+            build/SmokeResults.xcresult
+            build/job-budget.json
+            build/*-status.json
+            build/toolchain.txt
+            build/ui-results.json
