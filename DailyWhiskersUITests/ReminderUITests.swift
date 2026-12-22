@@ -246,8 +246,9 @@ final class ReminderUITests: XCTestCase {
         XCTAssertTrue(share.waitForExistence(timeout: 5)); share.tap()
         let sheet = app.otherElements["ActivityListView"]
         XCTAssertTrue(sheet.waitForExistence(timeout: 5))
-        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
-        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 15), .completed)
+        // Poll for absence without nesting the system sheet's retrying exists
+        // query inside another waiter while UIKit tears down its accessibility tree.
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 15))
         XCTAssertTrue(app.buttons["card-menu"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.buttons["card-menu"].label, "Today, Card Menu")
         app.buttons["open-saved-cards"].tap()
