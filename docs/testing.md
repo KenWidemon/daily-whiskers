@@ -83,7 +83,12 @@ cleanup-pending persistence through denied hidden queues, ineffective removal,
 repeat refresh/restart, authorized cleanup, and sampled authorization races.
 Test migrated OFF with retired/exposure-only history and `clearDelivered=false`,
 including owned delivered IDs; ON must also reject retired delivered IDs during
-cleanup verification. Missing/null legacy state must not imply never-scheduled.
+cleanup verification. Advance the date with an original delivered alert retained
+and a future request missing. On reopen, verify actual additions at the new
+horizon end, preserved exposure for missing dates, and no replay on repeat
+refresh. Compare with the same queue after dismissing the alert. Explicit OFF
+cleanup must still block refill while any owned alert remains. Missing/null
+legacy state must not imply never-scheduled.
 Test failures before and after the clearing save commits, preserving unrelated
 notifications, exposures and no-replay behavior. v3 journals must be rejected by
 the frozen v1/v2 reader. Check warning wording for saved ON/OFF and both denied
@@ -573,13 +578,37 @@ the exact source/diff, OS, simulator, selected checks and skips separately from 
   differs.
 - Run `SavedCardsTests/testAdaptiveCardAndSavedTilesAcrossWindowSizes` with the
   offline shortest/longest bundled-card fixtures. Compare portrait/landscape panel
-  spacing, uncropped artwork and readable quote/Vibe. Wide layouts must preserve
-  the artwork size, not merely fit the card bounds. Compare two iPad Saved tile
+  spacing, uncropped artwork and readable quote/Vibe. Full-size iPad layouts must
+  preserve the artwork size; smaller columns may scale the complete artwork
+  uniformly. Compare multi-column Saved tile
   top/bottom edges for unequal quote lengths. Resize an iPad window narrower and
   wider while a saved detail stays open; content identity and save state must remain.
   `DailyCardShareVisualTests` compares rendered artwork pixels at identical scale
   across stacked, wide, narrow and accessibility presentations, and verifies the
-  natural-height scrolling fallback. Repeat at the largest accessibility size:
+  natural-height scrolling fallback. `testDuoViewportVisualMatrix` additionally
+  checks opened tall/wide, outer tall/wide, intermediate and short content viewports,
+  including either side of the column-width boundary. It compares normalized
+  artwork pixels against the source so column scaling cannot silently crop or
+  stretch the image. These renderer viewports do not prove native safe areas.
+  Opened portrait/tall and square containers must retain stacked artwork/quote;
+  wide containers may use columns only when both content panels fit. Include a
+  near-square tall container whose card padding produces a wide content proposal,
+  so padding cannot accidentally select the landscape presentation. Regress iPad
+  portrait stacking, landscape artwork size, and constrained iPad windows.
+  `SavedCardsTests/testAdaptiveCardsInCurrentWindow` checks current-window layout,
+  unequal Saved tiles, retained identity and share/cancel without assuming that a
+  sensor orientation change resizes the native display. Run it in each native pose.
+  On an isolated Duo simulator use Device Hub's supported fold controls and repeat
+  both orientations on each display. Keep Today, Bonus, saved detail, sharing and
+  focused auth fields open while folding; verify identity, saved state, navigation,
+  reachable controls and retained field text. Capture actual native frames and
+  private before/after screenshots tied to the candidate. Do not substitute display
+  power overrides for fold transitions. On the Duo simulator, XCTest's main-screen
+  screenshot can capture the inactive outer display as black even when interaction
+  and bounds refer to the inner display. Inspect actual pixels; enumerate screens
+  with `simctl io <device> enumerate` and capture the active inner screen explicitly
+  for private visual evidence. Physical-device and VoiceOver acceptance
+  remain separate observed checks. Repeat at the largest accessibility size:
   one column, complete quotes, reachable
   full detail and Vibe through scrolling. These simulator fixtures never inspect
   an owner device or its saved collection.
@@ -587,7 +616,7 @@ the exact source/diff, OS, simulator, selected checks and skips separately from 
   Check empty and multi-card collections, centered tablet widths, and single-column
   accessibility layouts. Check ordinary phone portrait fit and complete artwork;
   shorter windows, larger text and unusually long content must scroll instead of
-  shrinking artwork or text. The secondary
+  reducing text or artwork below the useful column minimum. The secondary
   removal action retains its complete accessible label and a 44-point touch target.
   Saved thumbnails/quote excerpts must be usable and the reopened quote/vibe and
   actions reachable. VoiceOver speech/focus require separate observed acceptance;
@@ -693,3 +722,36 @@ app by PID or exact process name; neither attempt created a trace. Source review
 automated motion checks and scoped owner physical observations support this bounded
 acceptance exception. They establish no measured timeline shutdown, CPU reduction
 or energy savings. Final-head CI and independent integration review remain required.
+
+## Mischievous Cards
+
+Use a dedicated offline fixture and the `MischievousCardsTests` unit/UI suites.
+The fixture starts Off with a deterministic winning seed in UUID-scoped temporary
+SQLite storage; it never sets the system clock or uses an account. Release must
+exclude the fixture through `ci/check-release.py`. Record actual checks against
+the tested source; compilation or preview approval is not functional acceptance.
+The hosted iPhone UI stage in `ci/test-app.sh` selects the full
+`MischievousCardsTests` class alongside the existing smoke, Saved Cards, Stillness
+and Reminder classes. Confirm all four named tests executed with zero failures,
+skips or expected failures in the exact-head result bundle. The command-selection
+regression test prevents silently dropping a required class; it does not prove
+runtime execution. Hosted iPhone results do not replace local iPad or physical checks.
+
+- Verify a fresh guest starts Off; ordinary Bonus selection stays unchanged after
+  enabling on the same day. A new enabled winning day reveals the original Shadow
+  Lord artwork/quote in shared Bonus. Return to Today preserves its affirmation.
+- Test stable 10% selection and losing eligible days, just below/at/above 14 full
+  days, DST/timezone shifts, rollback/forward jumps and correction, long sleep,
+  relaunch, repeated/concurrent requests, toggles and failed commits.
+- Save/reopen/share after opting out; clear favorites, navigate account tools and
+  relaunch without losing day references/cooldown. Exercise v1 migration, corrupt
+  policy, database backup restoration and a separate fresh installation.
+- On iPhone/iPad, inspect portrait, landscape and largest Dynamic Type: full quote,
+  scrolling artwork, reachable menu/settings/save/share controls and help text.
+  Check VoiceOver label/state, toggle errors, reading/focus order and contrast;
+  hierarchy assertions do not establish spoken VoiceOver acceptance.
+- Toggle Stillness and actual system Reduce Motion live; both must freeze the
+  exterior wisps. Background/foreground must stop/resume according to policy.
+  Inspect matching native frames, preserve system settings and shut down owned
+  simulators. Physical accessibility, interruption/storage and performance checks
+  remain separate; do not infer them from simulator or historical preview evidence.

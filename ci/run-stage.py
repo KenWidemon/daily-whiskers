@@ -3,11 +3,14 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import selectors
 import signal
 import subprocess
 import sys
 import time
+
+import job_budget
 
 
 def write_record(path, record):
@@ -20,16 +23,29 @@ def initialize_budget(seconds, directory=Path('build')):
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError('Execution budget must be positive and finite')
     directory.mkdir(parents=True, exist_ok=True)
-    start = time.time()
-    deadline = start + seconds
-    write_record(directory / 'job-budget.json', {
-        'started': start, 'execution_seconds': seconds, 'deadline': deadline,
-        'source_sha': os.getenv('SOURCE_SHA'), 'run_id': os.getenv('GITHUB_RUN_ID'),
-        'run_attempt': os.getenv('GITHUB_RUN_ATTEMPT'), 'job': os.getenv('GITHUB_JOB'),
-        'shard': os.getenv('CI_SHARD_ID'),
-    })
+    deadline = job_budget.now() + seconds
+    # An exclusive create prevents a later stage from refreshing the budget.
+    with (directory / 'job-budget.json').open('x') as output:
+        json.dump(dict(job_budget.identity(), started=time.time(), execution_seconds=seconds,
+                       monotonic_deadline=deadline), output, indent=2)
     with open(os.environ['GITHUB_ENV'], 'a') as output:
         output.write(f'CI_EXECUTION_DEADLINE={deadline}\n')
+
+
+def mirror_to_console(chunk):
+    # Keep the watchdog independent of console backpressure. A writable pipe
+    # accepts PIPE_BUF bytes. The stage log always gets the full stream first.
+    try:
+        fd = sys.stdout.fileno()
+        for offset in range(0, len(chunk), select.PIPE_BUF):
+            if not select.select([], [fd], [], 0)[1]:
+                return False
+            part = chunk[offset:offset + select.PIPE_BUF]
+            if os.write(fd, part) != len(part):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def signal_group(process, signum):
@@ -43,30 +59,23 @@ def signal_group(process, signum):
 def run(stage, command, directory=Path('build'), *, deadline=None, grace_seconds=60):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f'{stage}-status.json'
-    start = time.time()
-    monotonic_start = time.monotonic()
-    record = {'stage': stage, 'status': 'running', 'started': start,
-              'source_sha': os.getenv('SOURCE_SHA'), 'tested_sha': os.getenv('TESTED_SHA'),
-              'run_id': os.getenv('GITHUB_RUN_ID'), 'run_attempt': os.getenv('GITHUB_RUN_ATTEMPT'),
-              'job': os.getenv('GITHUB_JOB'), 'shard': os.getenv('CI_SHARD_ID')}
+    start = job_budget.now()
+    record = dict(job_budget.identity(), stage=stage, status='running', started=time.time())
     if deadline is not None:
         if not math.isfinite(deadline):
             raise ValueError('Execution deadline must be finite')
-        record['deadline'] = deadline
+        record['monotonic_deadline'] = deadline
     write_record(path, record)
     interrupted = []
     previous_handlers = {}
     process = None
     code = 127
     reason = None
-    # Translate the cross-step wall-clock deadline once; subsequent watchdog
-    # checks use a monotonic clock so clock corrections cannot extend this stage.
-    stop_at = None if deadline is None else monotonic_start + max(0, deadline - start)
     try:
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous_handlers[signum] = signal.signal(signum, lambda sig, frame: interrupted.append(sig))
         with (directory / f'{stage}.log').open('wb') as log:
-            if stop_at is not None and time.monotonic() >= stop_at:
+            if deadline is not None and job_budget.now() >= deadline:
                 reason = 'timed_out'
                 record['error'] = 'Execution budget exhausted before stage; command not started'
             else:
@@ -76,11 +85,11 @@ def run(stage, command, directory=Path('build'), *, deadline=None, grace_seconds
                     selector.register(process.stdout, selectors.EVENT_READ)
                     shutdown_at = None
                     while True:
-                        now = time.monotonic()
+                        now = job_budget.now()
                         if reason is None and interrupted:
                             reason = 'interrupted'
                             record['signal'] = interrupted[0]
-                        if reason is None and stop_at is not None and now >= stop_at:
+                        if reason is None and deadline is not None and now >= deadline:
                             reason = 'timed_out'
                         if reason is not None and shutdown_at is None:
                             shutdown_at = now + grace_seconds
@@ -97,33 +106,39 @@ def run(stage, command, directory=Path('build'), *, deadline=None, grace_seconds
                             if chunk:
                                 log.write(chunk)
                                 log.flush()
-                                # Retained file is authoritative if CI's output pipe closes.
-                                try:
-                                    sys.stdout.write(chunk.decode('utf-8', errors='replace'))
-                                    sys.stdout.flush()
-                                except BrokenPipeError:
-                                    pass
+                                if not mirror_to_console(chunk):
+                                    record['console_truncated'] = True
                             else:
                                 selector.unregister(key.fileobj)
                         if process.poll() is not None and not selector.get_map():
+                            # The deadline or cancellation can arrive during the final read.
+                            expired = deadline is not None and job_budget.now() >= deadline
+                            if reason is None and (interrupted or expired):
+                                continue
+                            # A child finalizing its bundle can outlive the shell
+                            # and close stdout. Give the group its grace period.
+                            if reason is not None and signal_group(process, 0):
+                                continue
                             break
                 process.stdout.close()
                 try:
                     code = process.wait(timeout=5)
+                    record['command_exit_code'] = code
                 except subprocess.TimeoutExpired:
                     record['error'] = 'Process did not reap after bounded shutdown'
                     code = 137
                 # A child can survive after the parent closes its output. Never
                 # leave timeout/cancellation descendants running during collection.
-                if reason is not None:
-                    if signal_group(process, signal.SIGKILL):
-                        record['forced_kill'] = True
-                record['command_exit_code'] = code
+                if reason is not None and signal_group(process, signal.SIGKILL):
+                    record['forced_kill'] = True
     except OSError as error:
         record['error'] = type(error).__name__
         if process is not None:
             signal_group(process, signal.SIGKILL)
-            process.wait(timeout=5)
+            try:
+                record['command_exit_code'] = process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                record['error'] = 'Process did not reap after bounded shutdown'
         code = 127
     finally:
         for signum, handler in previous_handlers.items():
@@ -135,7 +150,7 @@ def run(stage, command, directory=Path('build'), *, deadline=None, grace_seconds
     elif code < 0:
         code = 128 - code
     record.update(status=reason or ('success' if code == 0 else 'failure'), exit_code=code,
-                  duration_seconds=round(time.monotonic() - monotonic_start, 2))
+                  ended=time.time(), duration_seconds=round(job_budget.now() - start, 2))
     write_record(path, record)
     return code
 
@@ -145,10 +160,12 @@ if __name__ == '__main__':
         if sys.argv[1] == 'init-budget':
             initialize_budget(float(sys.argv[2]))
             sys.exit(0)
-        raw = os.getenv('CI_EXECUTION_DEADLINE')
-        if os.getenv('GITHUB_ACTIONS') == 'true' and not raw:
-            raise ValueError('Hosted stages require an initialized execution deadline')
-        sys.exit(run(sys.argv[1], sys.argv[2:], deadline=float(raw) if raw else None))
-    except (ValueError, IndexError) as error:
+        if os.getenv('GITHUB_ACTIONS') == 'true':
+            deadline = job_budget.hosted_context(Path('build'))['monotonic_deadline']
+        else:
+            raw = os.getenv('CI_EXECUTION_DEADLINE')
+            deadline = float(raw) if raw else None
+        sys.exit(run(sys.argv[1], sys.argv[2:], deadline=deadline))
+    except (KeyError, OSError, ValueError, IndexError) as error:
         print(f'::error::{error}', file=sys.stderr)
         sys.exit(2)

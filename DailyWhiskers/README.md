@@ -65,8 +65,9 @@ a date after travel or a clock change reopens its original bonus; crossing into 
 previously unused date permits that date's one bonus. This is a local calendar policy,
 not a rolling 24-hour allowance or a mechanism to prevent manual clock changes.
 
-New selections use the validated bundled pack and exclude Today's stable cat ID,
-exact quote and decoded artwork pixels. Candidates rank by a date-and-ID SHA-256
+New ordinary selections draw from the Today cards plus the manifest’s Bonus-only
+cards. They exclude Today's stable cat ID, exact quote and decoded artwork
+pixels. Candidates rank by a date-and-ID SHA-256
 hash, preferring those absent from the seven most recently issued bonus records
 (by issuance order, not date order). Quote and pixel comparisons prevent aliases
 from bypassing recent avoidance. If all valid alternatives are recent, a recent
@@ -85,6 +86,47 @@ repository. A device backup may include it. Removing the app's data or restoring
 older backup can lose later date references; there is no server-side enforcement.
 See [bonus acceptance checks](../docs/testing.md#bonus-card).
 
+## Mischievous Cards
+
+**Settings > Mischievous Cards** is off by default and available to guests. When
+on, the first successful Bonus request on an eligible local day has a stable 10%
+chance of revealing Shadow Lord. Today stays unchanged. A SHA-256 draw keyed by a
+persisted installation seed and Gregorian local date uses rejection sampling into
+ten equally sized buckets; it is not a scheduled fortnightly appearance. At least
+14 full 24-hour periods must elapse between new reveals. Returning to an existing
+Bonus, saving, sharing and opting out never restart the cooldown or replace content.
+Enabling the setting after an ordinary Bonus was selected does not upgrade that day.
+
+SQLite schema 2 migrates the retained-card database without changing snapshot
+identity. Its singleton contains the opt-in, seed, latest evaluated local date,
+last reveal and conservative clock watermarks. Selection, exact artwork, day
+reference and history commit in the same immediate transaction. Setting changes
+use the same repository transaction boundary. Missing/corrupt policy fails closed
+for new selections/settings; intact retained cards remain readable and shareable.
+Clear Saved Cards and account changes do not reset this installation-owned state.
+Backups restore preference/history together; a reinstall without restoration starts
+Off. An older backup can lose later history; there is no server or cross-device check.
+
+Rollback freezes new reveals until the saved clock high-water value is reached;
+local dates no later than the latest evaluated day cannot earn a new rare draw.
+Timezone changes do not shorten elapsed cooldown. During a process lifetime, a
+continuous clock that includes sleep detects forward wall-clock skew over five
+minutes and persists a further 14-day hold. Only wall-clock watermarks persist;
+continuous-clock samples stay in memory. Correcting a mistakenly advanced clock
+can therefore delay eligibility until that future watermark/hold expires. Changes
+made while the app is absent cannot be verified, and this is not anti-tamper protection.
+
+Shadow Lord's original artwork and selected quote are a dedicated Bonus-only
+resource, outside the ordinary manifest. Revision-02 wisps decorate the shared
+screen presentation without changing its layout, controls or immutable content.
+Main billows cycle in roughly 8–14 seconds, with continuous motion and no opacity pulsing.
+Their outward reach contracts with the available side gutters on narrow views;
+ribbon thickness and vertical length remain unchanged. Roomy gutters retain the
+original placement, and the card plus its three-point border stays clear.
+Stillness, system Reduce Motion and inactive scenes use a fixed shadow composition.
+The ordinary share renderer exports the original artwork/quote without animation.
+See [Mischievous Cards acceptance](../docs/testing.md#mischievous-cards).
+
 ## Saved Cards
 
 Today, Bonus and saved-card details expose Share and Save/Remove in a native
@@ -97,8 +139,10 @@ button remains separate collection navigation; Today/Bonus switching and Setting
 remain separate controls. No extra Options menu is added to the collection list.
 Saved cards appear in a guest-accessible, newest-first
 collection labeled **On this device**, with uncropped artwork tiles on a centered,
-adaptive grid. On iPad at ordinary text sizes, each tile reserves three quote lines
-so neighboring tile edges align. Accessibility text sizes use one column and complete quote labels.
+adaptive grid. At ordinary text sizes, multi-column grids reserve three quote lines
+per tile so neighboring edges align; this follows available grid width, including
+opened iPhone Duo windows. Single-column tiles keep natural quote height.
+Accessibility text sizes use one column and complete quote labels.
 Reopen the full card, share its
 retained version, or deliberately remove it with the secondary destructive action.
 Saving an identical version again
@@ -121,16 +165,26 @@ collection loading/error presentation change.
 Compact portrait windows keep the phone quote typography and spacing. Artwork
 uses its natural aspect ratio at the available card width; text is never truncated
 or scaled down to force a fit. The visible window dimensions and measured content
-choose between a stacked card and a wide two-column card. When a stack is too tall
-and there is room for the full-size artwork plus a readable quote panel, artwork
-stays on the left with the full quote and Vibe on the right. Narrow or short windows,
-unusually long content and accessibility text use stacked scrolling instead of
-shrinking artwork. Larger stacked presentations retain the tighter quote spacing.
+choose between a stacked card and a wide two-column card. Tall and square windows
+keep the iPad-style stacked artwork and quote, scrolling when needed. Only a wider-than-tall
+container can consider columns; this uses the current safe container geometry before
+card padding, not device idiom or sensor orientation. When a stack is too tall
+in a wide container and both columns fit, artwork stays on the left with the full quote and Vibe on the
+right. Artwork scales uniformly from both available width and height, up to the
+existing 520-point iPad width. Columns require at least 300 points of artwork and
+320 points of quote-panel width; the full text must still fit the visible height.
+These are minimum useful content sizes within a wide container, not device-specific thresholds.
+Narrow or short windows, unusually long content and accessibility text use natural
+stacked scrolling. Text is never reduced and artwork is never cropped to force
+columns. Existing iPad layouts retain their artwork size where it fits. Larger
+stacked presentations retain the tighter quote spacing.
 Today, Bonus and saved detail reflow without changing the selected content or save
 state. The export layout is independent of this
 viewport adjustment. Today and saved detail use the same card renderer, including
 the themed frame, quote treatment and Vibe pill. Saved detail supplies its retained
-artwork, quote, vibe and archetype directly. **Saved Card Options** contains
+artwork, quote, optional dedication, vibe and archetype directly. A dedication
+appears directly below the quote in Bonus, Saved detail and the share image, and
+follows the quote in the text companion. **Saved Card Options** contains
 **Share Saved Card**, the destructive **Remove from Saved Cards** action, and offers
 **Save Card** after removal while the detail stays open. Its title changes from
 **Saved Card** to **Card** after removal and returns on re-save; Share and options
@@ -164,7 +218,8 @@ and a fixed sRGB RGBA8 pixel digest including dimensions. It excludes occurrence
 date, image name, manifest order and styling. Existing single quotes use a stable
 `legacy:<cardID>` quote ID and exact-text checksum revision; explicit quote
 identities can be supplied later without changing old snapshots. Bonus selection uses these same retained snapshots; no independent quote rotation
-is introduced.
+is introduced. Snapshots with a dedication include its exact text in revision
+format 2. Cards without one retain their original format 1 identity.
 
 Original PNG bytes are stored once per checksum, verified on import/read and
 never re-resolved through a mutable asset name. The current display and save
@@ -211,8 +266,8 @@ The daily Options menu offers **Share Today's Card** (or **Share Bonus Card**)
 to guests and signed-in users.
 It captures the displayed immutable card when tapped, so a foreground/day change cannot
 replace an in-flight export. The system share sheet receives a freshly rendered
-image and a plain-text quote/vibe companion; the user chooses a destination and
-confirms sending. There is no account requirement, upload, tracking, or automatic
+image and a plain-text companion with the quote and any dedication or vibe. The user
+chooses a destination and confirms sending. There is no account requirement, upload, tracking, or automatic
 posting in the app's sharing path. UIKit presents from the card screen's window
 root, with the persistent Options control as the iPad popover anchor. Preview metadata uses only
 the local export and branding, without a URL or network preview lookup.
@@ -223,10 +278,10 @@ access when opening the share sheet. Destination availability and successful
 saving still require device acceptance; a purpose string alone is not proof.
 
 The portrait export reuses `RitualCardPresentation`, including the archetype frame,
-ordinary-phone serif quote treatment and Vibe pill. Its natural-height artwork and
-measured text are independent of scroll position, screen size and Dynamic Type.
+ordinary-phone serif quote treatment, optional dedication and optional Vibe pill. Its natural-height
+artwork and measured text are independent of scroll position, screen size and Dynamic Type.
 The app retains the user's requested text size and scrolling behavior; the export
-uses a stable `.large` typography baseline. Artwork bytes, archetype, quote and
+uses a stable `.large` typography baseline. Artwork bytes, archetype, quote, dedication and
 vibe are frozen before rendering, including retry after a failed share.
 
 The proposed export format (pending owner visual approval) is 1080 pixels wide,
@@ -245,8 +300,8 @@ additions must pass the sharing tests and visual review.
 The app holds one export in memory, creates no temporary share files, and releases
 its image reference when the sheet completes or is dismissed. UIKit/destination
 apps manage any copies they create. A new bitmap excludes source image metadata;
-only artwork, quote, vibe, and branding are exported, without account identifiers,
-internal card IDs, date/location metadata, or Settings controls. Rendering or
+the export contains artwork, quote, optional dedication and vibe, and branding.
+It excludes account identifiers, internal card IDs, date/location metadata and Settings controls. Rendering or
 activity errors offer retry; cancellation leaves the daily card usable.
 
 Before release, confirm that the bundled artwork and quotes permit redistribution
@@ -462,7 +517,8 @@ assumed. Repeated times select the first occurrence. A missing wall time resolve
 to the next valid instant on that same date, including half-hour/midnight gaps.
 Queued requests retain their old zone until reopening. During unopened date-line
 travel, two scheduling dates can fall on one experienced local date. Settings
-discloses both finite coverage and this travel exception.
+discloses both finite coverage and this travel exception. It reports the count
+and latest scheduled time of confirmed requests. Intermediate dates can be skipped.
 
 A serialized scheduler writes a versioned, checksummed Application Support journal
 before notification side effects. Possibly-presented date/interval history survives
@@ -540,8 +596,12 @@ delivered snapshots, bracketed by schedulable authorization before, between and
 after. OFF requires no owned pending or delivered IDs. ON permits only
 exact-matching active originals; cancelled/retired IDs still prevent verification.
 An ON migration does not invent permission to clear old delivered notifications;
-those can leave verification pending and defer new scheduling. Explicit OFF
-retains delivered-cleanup intent until both snapshots confirm absence. Unknown
+those can leave verification pending. If both authorized pending snapshots match
+all active originals and the only owned delivered IDs are retired, elapsed requests
+with a saved exposure for the same target, ON can extend the queue past today
+and the last recorded request date. Earlier gaps stay unfilled. The alert and
+cleanup warning remain. Explicit OFF retains delivered-cleanup intent and blocks
+this refill even if re-enabled before both snapshots confirm absence. Unknown
 pending inventory or observed authorization loss cannot clear either flag.
 The delivered callback has no error/unavailable result in the current protocol;
 its returned inventory is an observation, not a guarantee of complete OS state.
@@ -651,13 +711,22 @@ CI copies `ci/firebase-test-config.plist` into the app resources before project
 generation. This fake fixture initializes the hosted test app without live
 Firebase access. PRs receive only `contents: read`, checkout does not persist
 credentials, and no release secrets are used. App validation runs the Debug
-unit suite, offline smoke, Saved Cards and Stillness Mode tests, and an unsigned Release build for
+unit suite, offline smoke, Saved Cards, Stillness Mode, Reminders and Mischievous
+Cards tests, and an unsigned Release build for
 `generic/platform=iOS Simulator`. Release compiles and packages simulator code;
 it is not a signed archive, device build, distribution or physical acceptance.
 
+Reminders, Mischievous Cards and Stillness UI helpers use one 150 ms native press
+per requested transition. State and persistence assertions remain mandatory;
+this bounded input choice adds no retry or programmatic state override and does
+not establish the cause of intermittent hosted switch failures.
+
 The required offline UI stage selects `RegressionSmokeTests`, `SavedCardsTests`,
-`SavedCardsLoadStateTests` and `StillnessModeTests`
-from the interaction scheme. The five smoke tests cover
+`SavedCardsLoadStateTests`, `StillnessModeTests`, `ReminderUITests` and
+`MischievousCardsTests` from the interaction scheme. The policy suite executes
+the actual UI shell command with a stub Xcode executable and checks that every
+required class is selected in full, exactly once, with no skip selectors.
+The five smoke tests cover
 guest daily content/relaunch, account tools open/dismiss, local reset and
 registration validation/navigation, and repeated registration editing after Back,
 Close and process relaunch, plus single-password Done submission to the rejecting
@@ -677,6 +746,15 @@ receives an injected read cancellation, fails again, and then recovers without d
 They seed a disposable SQLite file selected by
 `DW_SAVED_LOAD_TEST_ID` (a UUID), requiring the offline compile/launch gate plus
 `--ci-smoke-saved-load-fixture`. They never clear the ordinary collection.
+Reminders cover default-Off state, persistence/cancellation, authorization outcomes,
+notification navigation and largest-text controls with a synthetic notification client.
+The four Mischievous Cards tests cover default-Off and same-day stability;
+reveal, opt-out, relaunch, saving/sharing and returning to Today; native motion,
+Stillness and actual system Reduce Motion; and lifecycle plus largest-text
+portrait/landscape reachability. Their dedicated hosted simulator starts with
+Reduce Motion off; the motion test restores that system setting after exercising it.
+Hosted coverage is iPhone-only. Local iPad results and physical VoiceOver,
+interruption and energy acceptance remain separate evidence.
 These classes use accessible identifiers and
 bounded state waits, without retries, credentials, email or live account changes.
 The smoke and optional auth-layout Debug commands add `CI_SMOKE_TESTING`; with `DEBUG` and
@@ -736,78 +814,67 @@ resolution, build/test, and combined seconds. Record actual measurements and run
 links in the issue/PR, not a promised speedup or a README execution journal.
 Changing the epoch safely abandons an old cache without deleting evidence.
 
-The serial app job has a 90-minute hard timeout. After checkout, a shared
-75-minute execution budget covers preparation, cache restore, dependency
-resolution, unit/UI tests and Release. Each process stage uses the same absolute
-deadline; subsequent stages fail without starting once it expires. The remaining
-15 minutes cover runner/checkout overhead, up to 60 seconds of graceful process
-group shutdown plus bounded forced termination, result reading (45 seconds per
-bundle; two-minute step), cache save (one minute), artifact upload (five minutes),
-and summary publication (one minute). Checkout and cache restore are also bounded.
-This is a reserve under normal runner operation, not a guarantee during runner loss
-or service cancellation. `build/job-budget.json` and each stage status retain the
-budget/deadline and source/run/job identity; shards should set `CI_SHARD_ID` and
-initialize their own job budget once before validation.
+### UI execution limits and evidence reserve
 
-A deadline produces `timed_out` / wrapper exit 124 even if the terminated command
-returns zero; its original command exit remains recorded. SIGTERM/SIGINT produce
-`interrupted` with a nonzero wrapper exit. Logs stream and persist during execution.
-The runner sends SIGTERM to its command process group, allows result finalization,
-and escalates to SIGKILL after 60 seconds. Missing, partial or unreadable bundles
-remain failures. Evidence collection and upload run after ordinary stage failures
-or budget expiration. A missing/malformed hosted deadline fails closed.
+The full offline UI command sets both default and maximum XCTest execution
+allowances to **720 seconds** for every selected case. There are no exceptions.
+The [XCTest execution allowance](https://developer.apple.com/documentation/xctest/xctestcase/executiontimeallowance)
+is distinct from assertion waits. XCTest may take additional time to finalize
+diagnostics. Unit tests, including Swift Testing, share the job deadline.
 
-### UI execution limits
+Calibration on Xcode 26.6 (17F113), SDK 26.5, iPhone 17 Pro / iOS 26.4.1 used
+[PR validation](https://github.com/KenWidemon/daily-whiskers/actions/runs/50932485786/job/157237467849)
+(source `fd35481`, tested `4fc0967`) and the
+[matching post-merge tree](https://github.com/KenWidemon/daily-whiskers/actions/runs/50953766228/job/157299407965)
+(`957d372`). Both ran 32 UI cases. The slowest passes took 324.289 and
+340.382 seconds. The latter run failed a separate Saved Cards assertion.
+Twelve minutes allows over twice the slower pass and nearly four minutes
+beyond a [482.905-second pass in a separate shard rehearsal](https://github.com/KenWidemon/daily-whiskers/actions/runs/46266463934/job/141357424614).
+These are limited samples. Recheck slow passing cases and stage durations
+when the inventory, runner, toolchain or partitioning changes.
 
-The required offline UI invocation enables XCTest timeouts with both the default
-and maximum per-test execution allowance set to **720 seconds**. The maximum
-prevents an individual test's preferred allowance from escaping the limit. These
-are execution limits, separate from assertion waits and meaningful synchronization;
-no retry, skip selector, additional tap or assertion-wait change is introduced.
-See Apple's [execution allowance contract](https://developer.apple.com/documentation/xctest/xctestcase/executiontimeallowance)
-for minute rounding and the command-line maximum.
-No exceptions are currently configured. Xcode may spend additional time gathering
-timeout diagnostics, so this is not an exact wall-clock kill; the job watchdog
-bounds the overall process. Swift Testing/unit execution is bounded by the shared
-job deadline; this UI XCTest setting does not claim per-test Swift Testing limits.
+The serial job allows **100 minutes** from recorded checkout through unsigned
+Release. The passing PR took 78m35s. An [earlier green trunk run](https://github.com/KenWidemon/daily-whiskers/actions/runs/48044948834/job/147960309886)
+(`c3e8f1b`, before the Reminders change) took 83m50s, including 68m38s
+of UI work. This leaves 16m10s above that sample, enough for one full
+allowance plus several minutes of variation. Several slow cases can still
+exhaust the budget. Never add retries or increase assertion waits to fit it.
 
-The starting allowance is calibrated to two hosted iPhone 17 Pro / iOS 26.4.1,
-Xcode 26.6 / 17F113 / simulator SDK 26.5 samples:
-[run 42527479814](https://github.com/KenWidemon/daily-whiskers/actions/runs/42527479814)
-(source `8ba6bd88df3c385e354eb3efe76d67d55f587cce`, tested merge
-`9d372399f46bdda05cad3b974f593b4c7f29d570`) and
-[run 42533295957](https://github.com/KenWidemon/daily-whiskers/actions/runs/42533295957)
-(source `b830d77e44ad397a038f6f09e43239cfd7dd72ab`, tested merge
-`f5dfc1a9716db3ba5bce0872c66f440fc1229d60`). Application and test source are
-identical between these heads; only the workflow budget and README differ.
-The slowest completed valid case, Saved Cards adaptive-window coverage, took
-356.726 and 296.253 seconds. Paired largest-text geometry took 295.780 and
-238.857 seconds; registration editing/relaunch took 250.580 and 218.411 seconds.
-720 seconds gives roughly twice the observed maximum, rounded to whole minutes.
+The **115-minute** hard cap also covers checkout (3 minutes), recording the
+checkout and initializing the budget (1), process group shutdown (60 seconds
+for SIGTERM, then SIGKILL and up to 5 seconds to reap), result collection
+(2 minutes, 45 seconds per bundle), upload (5), successful cache save (1),
+summary (1) and runner overhead. Cache restore is inside execution. Preparation
+is capped at 95 minutes to leave room for that action's 5-minute cap.
 
-This is a provisional bound, not a statistical performance guarantee: only two
-runs, one device/toolchain and a limited runner-variability sample. The earlier
-run was cancelled by its job timeout with an incomplete UI bundle; its 26
-completed console timings are timing samples only, not passing suite evidence.
-The later complete bundle reports 31 UI cases with three ordinary assertion
-failures; failure durations are not used as normal completion thresholds. The
-comparison includes four Mischievous Cards cases from the separate draft #139,
-without adding that feature or changing trunk's required test selection. Retain
-that distinction when recalibrating after sharding, toolchain, test-inventory or
-runner changes. Validate normal slow cases and a deliberate over-budget probe
-with exact source/run/toolchain identities before treating a new limit as accepted.
+Initialize once per job after recording `TESTED_SHA`. Stages use a common
+monotonic deadline and record the source, checkout, run, attempt, job and
+`CI_SHARD_ID` (`serial` here). A future split must use a separate budget
+and unique identity for each job, retain both UI allowances and require
+every producer's matching evidence. Recalibrate those budgets independently.
 
-The deadline wrapper is exercised with real silent, SIGTERM-ignoring and descendant
-processes in `ci/test_time_limits.py`. To verify XCTest behavior separately, use an
-isolated disposable test target with a slow valid test below its chosen allowance
-and a hung test above it; require a failing command, a readable failing result
-bundle, and the original timeout diagnostic. Keep the deliberate failure out of
-required product inventory and never merge it or treat a failed proof as green.
+On budget exhaustion the wrapper exits 124 even if its command handles
+termination and exits zero. Further commands cannot start. Interruptions,
+XCTest failures, missing or inconsistent evidence and failed uploads all
+fail validation. Inspect `job-budget.json`, stage status files, logs and
+result bundles together. A stalled console can truncate the live copy
+while the file continues recording. For a deliberate timeout check, use
+an isolated synthetic case and slow positive control. Verify the named
+XCTest failure and readable upload separately from a short job deadline
+that rejects a later stage. Keep probes out of required test selection.
 
 Concurrency cancels superseded runs for the same PR/ref. Logs, timing summaries,
 and `.xcresult` bundles are uploaded when available, including failure paths,
-with seven-day retention. Hard termination can prevent artifact upload; missing
-artifacts are not proof of success.
+with 30-day retention. This gives investigation and acceptance reviews more time
+than seven days without the storage use of 90 days. The policy applies only to
+new artifacts uploaded by a revision with this setting; it does not extend or
+restore existing artifacts. After an authorized validation, verify the actual
+artifact expiry and source/tested SHA, run and attempt before relying on that
+window. Preserve still-needed evidence separately before its recorded expiry.
+Repository or organization limits can cap effective retention. Hard termination
+can prevent artifact upload; missing artifacts are not proof of success.
+The separate manual release-policy rehearsal retains its synthetic report for
+seven days, as documented in the [distribution record](../docs/distribution-readiness.md).
 
 ### Gate verification and rollout
 
