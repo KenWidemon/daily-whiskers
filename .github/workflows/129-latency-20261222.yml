@@ -155,7 +155,7 @@ jobs:
               return dict(exit=code,status=status,tool_seconds=round(time.monotonic()-begin,3),
                           completion_marker=b'sampling completed' in stderr.lower(),**frames)
 
-          def capture(reason, role, pid):
+          def capture(reason, role, pid, window):
               if role not in roles or not isinstance(pid,int) or pid<2:return
               try:
                   # PID originated in this destination's log stream. Recheck identity just before sampling.
@@ -165,6 +165,11 @@ jobs:
                       return
                   with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
                       dest=Path(tmp)/'profile.txt'
+                      # A queued worker can outlive the event or its replacement.
+                      active=armed.get(reason.partition('-')[0])
+                      if not active or active[0]!=window:
+                          emit('window_closed',reason=reason,role=role)
+                          return
                       emit('sample_started',reason=reason,role=role)
                       emit('profile',reason=reason,role=role,**collect_profile(pid,dest))
               except Exception as err:
@@ -181,7 +186,7 @@ jobs:
                       taken.add(key)
                       active={a:seen[a] for a in actors if a in seen}
                       emit('trigger',reason=key,roles=list(active))
-                      for name,pid in active.items():pool.submit(capture,key,name,pid)
+                      for name,pid in active.items():pool.submit(capture,key,name,pid,start)
 
           def handle(line):
               m=re.match(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.]\d+)\s+\S+\s+(\w+)\[(\d+):([a-fA-F0-9]+)\]\s+(.*)$',line)
@@ -293,14 +298,14 @@ jobs:
               return round((datetime.fromisoformat(b)-datetime.fromisoformat(a)).total_seconds(),3)
           def require_profiles(records):
               triggers={r['reason'] for r in records if r['tag']=='trigger'}
-              # An auxiliary service alone cannot establish the target's main-thread state.
-              def target(reason):
-                  return 'testmanagerd' if reason.startswith('screen-') else 'DailyWhiskers'
-              captured={r['reason'] for r in records if r['tag']=='profile'
-                        and r['role']==target(r['reason']) and r['status']=='finished'
-                        and r['exit']==0 and r['main']}
+              # SpringBoard supplies the orientation queried by the screenshot service.
+              needed={(reason,role) for reason in triggers
+                      for role in (('testmanagerd','SpringBoard') if reason.startswith('screen-')
+                                   else ('DailyWhiskers',))}
+              captured={(r['reason'],r['role']) for r in records if r['tag']=='profile'
+                        and r['status']=='finished' and r['exit']==0 and r['main']}
               assert 'baseline-1' in triggers, 'Missing baseline trigger'
-              assert not (triggers-captured), 'Missing usable stacks for '+str(sorted(triggers-captured))
+              assert not (needed-captured), 'Missing usable stacks for '+str(sorted(needed-captured))
 
           def main():
               F.mkdir(parents=True,exist_ok=True)
@@ -342,7 +347,7 @@ jobs:
                       if delta>=1:print('Delayed screenshot',k,x['time'],delta)
                   if k=='did_disappear' and 'will_disappear' in times:
                       print('Dismissal',times['will_disappear'],x['time'],elapsed(times['will_disappear'],x['time']))
-                  if k in ('late_main','trigger','sample_started','sample_error','stream_error','identity_changed','pdf_marker','ui_exit','method_started','appeared','will_disappear','did_disappear'):
+                  if k in ('late_main','trigger','window_closed','sample_started','sample_error','stream_error','identity_changed','pdf_marker','ui_exit','method_started','appeared','will_disappear','did_disappear'):
                       print('Event',json.dumps(x))
                   if k=='profile':
                       print('Sample',x['reason'],x['role'],x['exit'],x['status'],x['tool_seconds'],x['completion_marker'],len(x['main']),len(x['related']))

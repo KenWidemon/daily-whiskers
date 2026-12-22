@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 from textwrap import dedent
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 
 
 def load_script(workflow, delimiter):
@@ -57,7 +57,8 @@ def events(reason, result, role="DailyWhiskers"):
 
 def controls(workflow, delayed):
     os.environ.setdefault("RUNNER_TEMP", "/tmp")
-    collect = load_script(workflow, "OBSERVE")["collect_profile"]
+    observer = load_script(workflow, "OBSERVE")
+    collect = observer["collect_profile"]
     verify = load_script(workflow, "AUDIT")["require_profiles"]
 
     def trial(data, code):
@@ -84,7 +85,10 @@ def controls(workflow, delayed):
     assert all(item not in json.dumps(good).lower() for item in ("/private", "0x", "thread_", "???"))
     base = events("baseline-1", good)
     verify(base)
-    verify(base + events("screen-3", good, "testmanagerd") + events("dismiss-12", good))
+    screen = events("screen-3", good, "testmanagerd")
+    springboard = events("screen-3", good, "SpringBoard")[-1]
+    verify(base + screen + [springboard] + events("dismiss-12", good))
+    reject(base + screen)
     reject([])
     reject(events("screen-3", good, "testmanagerd"))
     reject(base + [dict(tag="trigger", reason="dismiss-3")])
@@ -104,7 +108,23 @@ def controls(workflow, delayed):
         reject(events("baseline-1", result))
         reject(base + events("absence-8", result))
         print("Rejected", status, "with", len(result["main"]), "retained main frames")
-    print("Verified redaction, required targets and failed or partial reports.")
+    # Exercise the capture path without invoking ps, sample or a simulator.
+    emit = Mock()
+    temp = MagicMock()
+    temp.return_value.__enter__.return_value = "/tmp"
+    collect_stub = Mock(return_value=good)
+    observer["seen"]["DailyWhiskers"] = 123
+    with patch.dict(observer, emit=emit, collect_profile=collect_stub), \
+         patch.object(observer["sp"], "check_output", return_value="DailyWhiskers"), \
+         patch.object(observer["tempfile"], "TemporaryDirectory", temp):
+        for new_window in (None, 2, 1):
+            if new_window:
+                observer["armed"]["dismiss"] = (new_window, (), ())
+            observer["capture"]("dismiss-3", "DailyWhiskers", 123, 1)
+        tags = [call.args[0] for call in emit.call_args_list]
+        assert tags == ["window_closed", "window_closed", "sample_started", "profile"]
+        collect_stub.assert_called_once()
+    print("Verified redaction, required targets, active windows and partial reports.")
 
     if delayed:
         # Simulate one second of sampling and eleven more to produce a report.
