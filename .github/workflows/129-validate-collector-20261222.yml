@@ -1,0 +1,237 @@
+name: DW129 validate collector bf31a05
+on:
+  push:
+    branches: [codex/129-validate-collector-20261222]
+    paths: [.github/workflows/129-validate-collector-20261222.yml]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  observe:
+    name: Two unchanged UI methods and simulator traces
+    if: github.repository == 'KenWidemon/daily-whiskers' && github.ref == 'refs/heads/codex/129-validate-collector-20261222' && github.event.before == 'bf31a0557cfc46fb56478c285f14b34c7e5c5d76' && github.run_attempt == 1
+    runs-on: macos-26
+    timeout-minutes: 115
+    env:
+      CANDIDATE: bf31a0557cfc46fb56478c285f14b34c7e5c5d76
+      CI_SHARD_ID: serial
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      SOURCE_SHA: e7d27a20d78466085b2bbbc81c915ed70ccc38ab
+      TESTED_SHA: e7d27a20d78466085b2bbbc81c915ed70ccc38ab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          ref: e7d27a20d78466085b2bbbc81c915ed70ccc38ab
+          persist-credentials: false
+      - name: Pin merged checkout, UI tests and original command
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = 93a7e5aa803315fbf49bd61d93e4cdfdf3213e1f
+          cat > "$RUNNER_TEMP/hashes" <<'HASH'
+          ef2c284d060e4cc89bb0176402945bda1eec74244e136cb337287f09be6de0a6  ci/test-app.sh
+          1e24f49b7bed18f923a4691ba45074bb5c172008a76b74facff2b48669919636  DailyWhiskersUITests/ReminderUITests.swift
+          bfbd8e8e3155a7e20b3c021fb9c64111db480cff61ebdd65e6483eb563de5bec  DailyWhiskersUITests/MischievousCardsTests.swift
+          HASH
+          shasum -a 256 -c "$RUNNER_TEMP/hashes"
+          python3 ci/run-stage.py init-budget 6000
+          mkdir -p build/focus
+          echo "Testing $SOURCE_SHA on diagnostic controller $GITHUB_SHA"
+      - name: Read pinned collector and controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          ref: bf31a0557cfc46fb56478c285f14b34c7e5c5d76
+          path: collector
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/129-latency-20261222.yml
+            /ci/diagnostics/check_latency_collector.py
+      - name: Verify candidate and exercise its positive and negative controls
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          test "$(git -C collector rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git -C collector rev-parse 'HEAD^{tree}')" = fddb1092c86eea270a4420d0880be8f0d09ebe1b
+          test "$(git hash-object collector/.github/workflows/129-latency-20261222.yml)" = e39f0bb325c62dd556971bbea0598149185b17b7
+          test "$(git hash-object collector/ci/diagnostics/check_latency_collector.py)" = 22982e11b71a928cea48459578154111e3cd0b7f
+          echo "$CANDIDATE" | tee build/focus/candidate.txt
+          python3 -B -u collector/ci/diagnostics/check_latency_collector.py --delayed-output | tee build/focus/controls.log
+      - name: Prepare the repository toolchain and simulator
+        timeout-minutes: 15
+        run: python3 ci/run-stage.py prepare bash ci/prepare-app.sh
+      - name: Restore the pinned SwiftPM cache without saving
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        timeout-minutes: 5
+        with:
+          path: build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode-26.6-17F113-iphonesimulator-26.5-${{ hashFiles('DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-v2
+      - name: Resolve the locked packages
+        timeout-minutes: 15
+        run: python3 ci/run-stage.py resolve bash ci/test-app.sh resolve
+      - name: Prepare temporary selector and scoped stack collector
+        run: |
+          set -euo pipefail
+          umask 077
+          shasum -a 256 -c "$RUNNER_TEMP/hashes"
+          git diff --exit-code HEAD -- DailyWhiskersUITests ci DailyWhiskers
+          python3 - <<'EXTRACT'
+          from pathlib import Path
+          from textwrap import dedent
+          import os
+          yml = Path("collector/.github/workflows/129-latency-20261222.yml").read_text()
+          for key, file in [("SELECT", "select.sh"), ("OBSERVE", "observe.py"), ("AUDIT", "audit.py")]:
+              start, end = "<<'" + key + "'\n", "\n          " + key + "\n"
+              assert yml.count(start) == yml.count(end) == 1
+              script = dedent(yml.split(start)[1].split(end)[0]) + "\n"
+              (Path(os.environ["RUNNER_TEMP"]) / file).write_text(script)
+              print("Extracted", key, len(script), "characters")
+          EXTRACT
+          bash -n "$RUNNER_TEMP/select.sh"
+          python3 -m py_compile "$RUNNER_TEMP/observe.py" "$RUNNER_TEMP/audit.py"
+          xcrun simctl bootstatus "$SIMULATOR_ID" -b
+        timeout-minutes: 5
+      - name: Run exactly two methods with the original XCTest limits
+        id: focused
+        timeout-minutes: 40
+        run: python3 -u "$RUNNER_TEMP/observe.py"
+      - name: Verify the selected inventory, exits and stack evidence
+        if: always() && steps.focused.outcome != 'skipped'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c "$RUNNER_TEMP/hashes"
+          git diff --exit-code HEAD -- DailyWhiskersUITests ci DailyWhiskers
+          python3 -u "$RUNNER_TEMP/audit.py"
+      - name: Check that focused evidence cannot qualify the full gate
+        if: always() && steps.focused.outcome != 'skipped'
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          status=0
+          python3 ci/results.py collect || status=$?
+          test "$status" -eq 1
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          data=json.loads(Path('build/results.json').read_text())
+          assert not data['verified'] and not data['errors']
+          assert data['stages']['unit']['status']==data['stages']['release']['status']=='not run'
+          print('Full evidence rejected with exit 1 as expected for focused selection.')
+          PY
+      - name: Retain synthetic XCTest evidence and filtered diagnostic frames
+        if: always()
+        timeout-minutes: 5
+        id: retain
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dw129-collector-bf31a05-e7d27a2
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            build/focus/
+            build/SmokeResults.xcresult
+            build/job-budget.json
+            build/*-status.json
+            build/toolchain.txt
+            build/ui-results.json
+      - name: Independently fetch, check and reopen the retained artifact
+        if: always() && steps.retain.outcome == 'success'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPLOAD_ID: ${{ steps.retain.outputs.artifact-id }}
+          UPLOAD_DIGEST: ${{ steps.retain.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$UPLOAD_ID" && test -n "$UPLOAD_DIGEST"
+          echo "Reading retained artifact $UPLOAD_ID"
+          for delay in 0 3 8 15; do
+            sleep "$delay"
+            if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$UPLOAD_ID/zip" > "$RUNNER_TEMP/retained.zip" 2> "$RUNNER_TEMP/reader.log" && test -s "$RUNNER_TEMP/retained.zip"; then
+              break
+            fi
+          done
+          unset GH_TOKEN
+          test -s "$RUNNER_TEMP/retained.zip"
+          python3 -u - <<'VERIFY'
+          import hashlib, json, os, subprocess, zipfile
+          from collections import Counter
+          from pathlib import Path, PurePosixPath
+          def check_zip(archive, expected):
+              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              assert digest == expected.split(":")[-1], "Downloaded archive digest differs"
+              with zipfile.ZipFile(archive) as z:
+                  names = [p for p in z.namelist() if not p.endswith("/")]
+                  assert names and len(set(names)) == len(names)
+                  prefix = "build/" if all(n.startswith("build/") for n in names) else ""
+                  assert z.testzip() is None, "Bad archive CRC"
+                  paths = []
+                  for n in names:
+                      item = PurePosixPath(n[len(prefix):])
+                      assert not item.is_absolute() and ".." not in item.parts and "\\" not in n
+                      assert item.parts[0] in ("SmokeResults.xcresult", "focus") or (
+                          len(item.parts) == 1 and (item.name.endswith("-status.json")
+                          or item.name in ("job-budget.json", "ui-results.json", "toolchain.txt")))
+                      paths.append(str(item))
+                  assert len(paths) == len(set(paths))
+                  print("Verified downloaded ZIP SHA256", digest, "bytes", archive.stat().st_size, "CRC entries", len(names))
+                  return dict(zip(paths, names))
+          def check_download():
+              temp = Path(os.environ["RUNNER_TEMP"])
+              archive = temp / "retained.zip"
+              names = check_zip(archive, os.environ["UPLOAD_DIGEST"])
+              dest = temp / "retained"
+              dest.mkdir()
+              with zipfile.ZipFile(archive) as z:
+                  for file, member in names.items():
+                      data = z.read(member)
+                      assert data == (Path("build") / file).read_bytes(), "Archived member differs"
+                      out = dest / file
+                      out.parent.mkdir(exist_ok=True, parents=True)
+                      out.write_bytes(data)
+              print("All returned files matched original bytes")
+              assert {"job-budget.json", "ui-status.json", "toolchain.txt", "focus/controls.log",
+                      "focus/proof.json", "focus/events.jsonl", "focus/candidate.txt"} <= names.keys()
+              assert (dest / "focus/candidate.txt").read_text().strip() == os.environ["CANDIDATE"]
+              proof = json.loads((dest / "focus/proof.json").read_text())
+              assert proof["run"] == os.environ["GITHUB_RUN_ID"] and proof["attempt"] == "1"
+              assert proof["source"] == os.environ["SOURCE_SHA"] and proof["controller"] == os.environ["GITHUB_SHA"]
+              assert proof["full_gate"] is False
+              def reopen(part):
+                  return json.loads(subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results",
+                      part, "--path", str(dest / "SmokeResults.xcresult")], timeout=45))
+              summary = reopen("summary")
+              tests = reopen("tests")
+              rows = []
+              def visit(node):
+                  if node.get("nodeType") == "Test Case":
+                      rows.append((node["nodeIdentifier"], node["result"]))
+                  for child in node.get("children", []):
+                      visit(child)
+              for root in tests["testNodes"]:
+                  visit(root)
+              assert Counter(rows) == Counter((r[0], r[1]) for r in proof["rows"])
+              assert all(summary[k] == v for k, v in proof["counts"].items())
+              print("Reopened retained results", rows, proof["counts"])
+              events = [json.loads(row) for row in (dest / "focus/events.jsonl").read_text().splitlines()]
+              assert dict(Counter(e["tag"] for e in events)) == proof["observations"]
+              required, valid, attempted = set(), set(), set()
+              for e in events:
+                  if e["tag"] == "trigger":
+                      targets = ["testmanagerd", "SpringBoard"] if e["reason"].startswith("screen-") else ["DailyWhiskers"]
+                      required.update((e["reason"], role) for role in targets)
+                      attempted.update((e["reason"], role) for role in e["roles"])
+                  if e["tag"] == "profile" and e["status"] == "finished" and e["exit"] == 0 and e["main"]:
+                      valid.add((e["reason"], e["role"]))
+              print("Required", sorted(required), "usable", sorted(valid), "missing required", sorted(required-valid),
+                    "missing optional", sorted(attempted-required-valid))
+              assert ("baseline-1", "DailyWhiskers") in required and required <= valid
+          if __name__ == "__main__":
+              check_download()
+          VERIFY
