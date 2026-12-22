@@ -1,0 +1,102 @@
+name: Saved Cards four-case comparison 133
+on:
+  push:
+    branches: [codex/133-saved-options-observation]
+    paths: [.github/workflows/133-options-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Saved Cards (${{ matrix.side }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/133-saved-options-observation'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: base
+            sha: 957d372e60eecacaddbcd1b663a01d61817db8b1
+            tree: d02e4ce364689f7026231822ab5685364ad2d205
+          - side: patch
+            sha: f9680fa3ea2a3eebc06b71de2f409e0d5f618355
+            tree: 28abe4d8911c5471f6497721b807e2f5a194e07b
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      EXPECTED_SHA: ${{ matrix.sha }}
+      EXPECTED_TREE: ${{ matrix.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Verify source, toolchain, and offline fixture
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git log -1 --format='Source %H tree %T'
+          mkdir -p build
+          bash ci/prepare-app.sh
+      - name: Resolve pinned dependencies
+        run: bash ci/test-app.sh resolve >build/resolve.log 2>&1
+      - name: Run the four consecutive Saved Cards cases
+        run: |
+          set -euo pipefail
+          runtime="$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; print(next(r["identifier"] for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and r["version"]=="26.4.1" and ".iOS-" in r["identifier"]))')"
+          device="$(xcrun simctl create 'DW133 Temporary Order QA' com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")"
+          cleanup() {
+            xcrun simctl shutdown "$device" || true
+            xcrun simctl delete "$device" || echo "::warning::Disposable simulator deletion not verified."
+          }
+          trap cleanup EXIT
+          xcrun simctl bootstatus "$device" -b
+          result=0
+          xcodebuild test -project DailyWhiskers.xcodeproj -scheme DailyWhiskersInteraction -configuration Debug \
+            -destination "platform=iOS Simulator,id=$device,arch=arm64" \
+            -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/build/SourcePackages" \
+            -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution \
+            -derivedDataPath build/DiagnosticDerived -resultBundlePath build/Diagnostic.xcresult \
+            -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO \
+            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) CI_SMOKE_TESTING' \
+            -only-testing:DailyWhiskersUITests/SavedCardsTests/testLargestTextPairedGeometryAndOptions \
+            -only-testing:DailyWhiskersUITests/SavedCardsTests/testLargestTextSavedCardQuoteAndControlsRemainReachable \
+            -only-testing:DailyWhiskersUITests/SavedCardsTests/testOrdinaryPortraitCardFitsWithoutScrolling \
+            -only-testing:DailyWhiskersUITests/SavedCardsTests/testSaveRelaunchReopenShareRemoveAndConfirmedClear \
+            >build/diagnostic.log 2>&1 || result=$?
+          echo "xcodebuild exit $result"
+          cmp DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$RUNNER_TEMP/Package.resolved.expected"
+          xcrun xcresulttool get test-results summary --path build/Diagnostic.xcresult >build/summary.json
+          xcrun xcresulttool get test-results tests --path build/Diagnostic.xcresult >build/cases.json
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          expected = ["testLargestTextPairedGeometryAndOptions","testLargestTextSavedCardQuoteAndControlsRemainReachable","testOrdinaryPortraitCardFitsWithoutScrolling","testSaveRelaunchReopenShareRemoveAndConfirmedClear"]
+          log = Path('build/diagnostic.log').read_text(errors='replace')
+          started = re.findall(r"Test Case '-\[DailyWhiskersUITests\.SavedCardsTests (test\w+)\]' started\.", log)
+          summary = json.loads(Path('build/summary.json').read_text())
+          print('Execution order', started)
+          print('Summary', {k: summary[k] for k in ['totalTestCount', 'passedTests', 'failedTests', 'skippedTests', 'expectedFailures']})
+          device = summary['devicesAndConfigurations'][0]['device']
+          print('Destination', [device[k] for k in ['modelName', 'osVersion', 'osBuildNumber', 'architecture']])
+          def cases(value):
+              if isinstance(value, list):
+                  for child in value:
+                      yield from cases(child)
+              elif isinstance(value, dict):
+                  if value.get('nodeType') == 'Test Case':
+                      yield value
+                  for child in value.values():
+                      yield from cases(child)
+          observed = list(cases(json.loads(Path('build/cases.json').read_text())))
+          for c in observed:
+              print(c['name'], c['result'], round(c['durationInSeconds'], 3), 's')
+          print('SavedCardsTests failure lines', re.findall(r'SavedCardsTests\.swift:(\d+): error:', log))
+          assert started == expected, 'Unexpected or incomplete case order'
+          assert sorted(c['name'] for c in observed) == sorted(n + '()' for n in expected)
+          assert summary['totalTestCount'] == summary['passedTests'] == 4
+          assert summary['failedTests'] == summary['skippedTests'] == summary['expectedFailures'] == 0
+          assert all(c['result'] == 'Passed' for c in observed)
+          assert (device['osVersion'], device['modelName'], device['architecture']) == ('26.4.1', 'iPhone 17 Pro', 'arm64')
+          PY
+          exit "$result"
