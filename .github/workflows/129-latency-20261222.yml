@@ -124,13 +124,36 @@ jobs:
                   m=re.search(r'\b(\d+)\s+(.+?)\s+\(in ([A-Za-z0-9_+.-]{1,80})\)',line)
                   if not m:continue
                   n,sym,mod=m.groups()
-                  if not re.fullmatch(r'[a-zA-Z0-9_ +:.$<>()\[\],~?*-]{1,190}',sym) or '0x' in sym or '0x' in mod:continue
+                  if not re.fullmatch(r'[a-zA-Z0-9_ +:.$<>()\[\],~?*-]{1,190}',sym) or '0x' in (sym+mod).lower() or not sym.strip(' ?'):continue
                   frame=[int(n),mod,sym.strip()]
                   if section=='main':
                       if len(main)<96:main.append(frame)
                   elif len(other)<60 and re.search(r'AX|Accessibility|PDF|XCT|[sS]creenshot|[sS]napshot|[oO]rientation|[dD]isplay|[Dd]ismiss|[dD]lopen|mach_msg|semaphore_wait',mod+' '+sym):
                       other.append(frame)
               return dict(main=main,related=other)
+
+          def collect_profile(pid, dest, run=sp.run):
+              # Only one second is sampled. Keep reporting off the XCTest path and bound
+              # the total tool lifetime separately. A failed reporter can leave a prefix.
+              begin=time.monotonic()
+              try:
+                  result=run(['/usr/bin/sample',str(pid),'1','10','-file',str(dest)],
+                             capture_output=True,timeout=45)
+                  code=result.returncode
+                  stderr=result.stderr or b''
+                  status='finished' if code==0 else 'tool_error'
+              except sp.TimeoutExpired as exc:
+                  stderr=exc.stderr or b''
+                  code=124
+                  status='report_timeout'
+              raw=dest.read_text(errors='replace') if dest.is_file() else ''
+              frames=symbols(raw)
+              # Preserve filtered partial frames for diagnosis without accepting them.
+              if not raw and status=='finished':status='missing_report'
+              elif not any(frames.values()) and status=='finished':status='no_frames'
+              # Record only a phase marker. Tool messages can contain private paths.
+              return dict(exit=code,status=status,tool_seconds=round(time.monotonic()-begin,3),
+                          completion_marker=b'sampling completed' in stderr.lower(),**frames)
 
           def capture(reason, role, pid):
               if role not in roles or not isinstance(pid,int) or pid<2:return
@@ -143,9 +166,7 @@ jobs:
                   with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as tmp:
                       dest=Path(tmp)/'profile.txt'
                       emit('sample_started',reason=reason,role=role)
-                      r=sp.run(['/usr/bin/sample',str(pid),'1','10','-file',str(dest)],capture_output=True,timeout=10)
-                      frames=symbols(dest.read_text(errors='replace')) if dest.is_file() else dict(main=[],related=[])
-                      emit('profile',reason=reason,role=role,exit=r.returncode,**frames)
+                      emit('profile',reason=reason,role=role,**collect_profile(pid,dest))
               except Exception as err:
                   emit('sample_error',reason=reason,role=role,error=type(err).__name__)
 
@@ -270,6 +291,17 @@ jobs:
               return json.loads(sp.check_output(['xcrun','xcresulttool','get','test-results',what,'--path',str(B/'SmokeResults.xcresult')],timeout=45))
           def elapsed(a,b):
               return round((datetime.fromisoformat(b)-datetime.fromisoformat(a)).total_seconds(),3)
+          def require_profiles(records):
+              triggers={r['reason'] for r in records if r['tag']=='trigger'}
+              # An auxiliary service alone cannot establish the target's main-thread state.
+              def target(reason):
+                  return 'testmanagerd' if reason.startswith('screen-') else 'DailyWhiskers'
+              captured={r['reason'] for r in records if r['tag']=='profile'
+                        and r['role']==target(r['reason']) and r['status']=='finished'
+                        and r['exit']==0 and r['main']}
+              assert 'baseline-1' in triggers, 'Missing baseline trigger'
+              assert not (triggers-captured), 'Missing usable stacks for '+str(sorted(triggers-captured))
+
           def main():
               F.mkdir(parents=True,exist_ok=True)
               budget=read(B/'job-budget.json')
@@ -301,7 +333,6 @@ jobs:
               print('Observation counts',dict(by))
               times={}
               durations=[]
-              profiles=[]
               for x in records:
                   k=x['tag']
                   if k in ('request','appeared','will_disappear'):times[k]=x['time']
@@ -311,13 +342,12 @@ jobs:
                       if delta>=1:print('Delayed screenshot',k,x['time'],delta)
                   if k=='did_disappear' and 'will_disappear' in times:
                       print('Dismissal',times['will_disappear'],x['time'],elapsed(times['will_disappear'],x['time']))
-                  if k in ('late_main','trigger','sample_error','stream_error','identity_changed','pdf_marker','ui_exit','method_started','appeared','will_disappear','did_disappear'):
+                  if k in ('late_main','trigger','sample_started','sample_error','stream_error','identity_changed','pdf_marker','ui_exit','method_started','appeared','will_disappear','did_disappear'):
                       print('Event',json.dumps(x))
                   if k=='profile':
-                      print('Sample',x['reason'],x['role'],x['exit'],len(x['main']),len(x['related']))
+                      print('Sample',x['reason'],x['role'],x['exit'],x['status'],x['tool_seconds'],x['completion_marker'],len(x['main']),len(x['related']))
                       print('Main frames',json.dumps(x['main'][:48]))
                       print('Related frames',json.dumps(x['related'][:24]))
-                      profiles.append(x)
               print('Max request to prepare',max(durations,default=None),'max AX snapshot',max((x['seconds'] for x in records if x['tag']=='snapshot'),default=None))
               proof=dict(source=budget['tested_sha'],controller=os.environ['GITHUB_SHA'],run=budget['run_id'],attempt=budget['run_attempt'],full_gate=False,rows=rows,counts=counts,observations=by,request_to_prepare=durations)
               # Correlate the first request after the verified system state and the native absence activity.
@@ -352,7 +382,7 @@ jobs:
               assert all(r[1]=='Passed' and r[2]>0 for r in rows) and list(counts.values())==[2,2,0,0,0]
               assert stage['status']=='success' and stage['exit_code']==stage['command_exit_code']==0
               assert by['request'] and by['prepare'] and by['appeared'] and by['did_disappear'] and not by['stream_error']
-              assert any(x['exit']==0 and (x['main'] or x['related']) for x in profiles), 'No usable diagnostic sample'
+              require_profiles(records)
               print('Both selected tests and focused diagnostics verified. No full-suite verdict.')
           if __name__=='__main__':main()
           AUDIT
