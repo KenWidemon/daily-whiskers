@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import job_budget
+
 SUITES = {"unit": "TestResults.xcresult", "ui": "SmokeResults.xcresult"}
 STAGES = ("prepare", "resolve", "unit", "ui", "release")
 
@@ -27,17 +29,47 @@ def test_counts(summary):
     if devices and all(type(d.get(k)) is int and d[k] >= 0 for d in devices for k in run_keys):
         counts["executions"] = sum(d[k] for d in devices for k in run_keys)
     counts["result"] = summary.get("result", "unknown")
-    counts["valid_pass"] = (counts["totalTestCount"] > 0 and counts["result"] == "Passed"
+    # Preserve XCTest's specific diagnostic. An assertion wait that times out
+    # is a test failure, but is not an execution-allowance failure.
+    failures = summary.get("testFailures", [])
+    counts["execution_timeouts"] = [
+        f.get("testIdentifierString") or f.get("testName") or "unknown test"
+        for f in failures if str(f.get("failureText")).startswith("Test exceeded execution time allowance")
+    ]
+    counts["valid_pass"] = (not failures and counts["totalTestCount"] > 0 and counts["result"] == "Passed"
                             and counts["failedTests"] == 0 and counts["skippedTests"] == 0
                             and counts["expectedFailures"] == 0)
     return counts
 
 
-def collect(directory):
+def collect(directory, *, hosted=False):
+    directory.mkdir(parents=True, exist_ok=True)
     records = {}
+    context = None
+    errors = []
+    if hosted:
+        try:
+            context = job_budget.hosted_context(directory)
+        except (KeyError, OSError, ValueError):
+            errors.append("Execution budget missing, invalid or from a different job")
+
     for stage in STAGES:
         path = directory / f"{stage}-status.json"
-        records[stage] = json.loads(path.read_text()) if path.exists() else {"status": "not run"}
+        try:
+            record = json.loads(path.read_text())
+            if not isinstance(record, dict) or not isinstance(record.get("status"), str):
+                raise ValueError("Invalid stage record")
+        except FileNotFoundError:
+            record = {"status": "not run"}
+        except (OSError, ValueError):
+            record = {"status": "unreadable"}
+        # Only the current bundle reader can supply counts, never an old status.
+        record.pop("tests", None)
+        if context and record["status"] == "success":
+            expected = dict(context, stage=stage, command_exit_code=0, exit_code=0)
+            if any(type(record.get(k)) is not type(v) or record[k] != v for k, v in expected.items()):
+                errors.append(f"{stage} success has inconsistent job identity, deadline or exit codes")
+        records[stage] = record
     for stage, bundle in SUITES.items():
         record = records[stage]
         if not (directory / bundle).exists():
@@ -45,14 +77,15 @@ def collect(directory):
             continue
         try:
             raw = subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "summary",
-                                           "--path", str(directory / bundle)], text=True, stderr=subprocess.PIPE)
+                                           "--path", str(directory / bundle)], text=True, stderr=subprocess.PIPE,
+                                          timeout=45)
             (directory / f"{stage}-results.json").write_text(raw)
             record["tests"] = test_counts(json.loads(raw))
-        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError) as error:
             record["results_error"] = f"Unreadable result bundle ({type(error).__name__}); counts unavailable"
-    valid = all(records[s]["status"] == "success" for s in STAGES) and all(
+    valid = not errors and all(records[s]["status"] == "success" for s in STAGES) and all(
         records[s].get("tests", {}).get("valid_pass", False) for s in SUITES)
-    output = {"stages": records, "verified": valid}
+    output = {"stages": records, "verified": valid, "errors": errors}
     (directory / "results.json").write_text(json.dumps(output, indent=2))
     return valid
 
@@ -85,6 +118,10 @@ def render(directory):
         if status == "running":
             status = "interrupted / cancelled / infrastructure termination; no completed result"
         lines.append(f"| {stage} | {safe(status)} | {safe(record.get('duration_seconds', 'unavailable'))} |")
+        if status in ('timed_out', 'interrupted'):
+            lines.append(f"| {stage} termination | Wrapper exit {safe(record.get('exit_code', 'unavailable'))}; "
+                         f"command exit {safe(record.get('command_exit_code', 'not started / unavailable'))}; "
+                         f"forced kill {safe(record.get('forced_kill', False))} | — |")
         if stage in SUITES:
             tests = record.get("tests")
             if tests:
@@ -92,10 +129,13 @@ def render(directory):
                              f"{tests['failedTests']} failed, {tests['skippedTests']} skipped, "
                              f"{tests['expectedFailures']} expected failures; "
                              f"{safe(tests['executions'])} executions including dynamic parameters | — |")
+                for name in tests.get("execution_timeouts", []):
+                    lines.append(f"| {stage} XCTest execution timeout | {safe(name)} | — |")
             else:
                 lines.append(f"| {stage} tests | {safe(record.get('results_error', 'Counts unavailable'))} | — |")
     lines += ["", "Counts come from xcresulttool across XCTest and Swift Testing. "
               "Parameterized executions and test cases are different counts; no console totals are added.", ""]
+    lines.extend(data.get("errors", []))
     toolchain = directory / "toolchain.txt"
     lines.append("Toolchain: " + safe(toolchain.read_text().strip() if toolchain.exists() else "unavailable (preparation did not complete)"))
     lines.append("Requested Debug destination: iPhone 17 Pro / iOS 26.4.1 / arm64. "
@@ -133,9 +173,11 @@ if __name__ == "__main__":
     parser.add_argument("--directory", type=Path, default=Path("build"))
     args = parser.parse_args()
     if args.command == "collect":
-        sys.exit(0 if collect(args.directory) else 1)
+        sys.exit(0 if collect(args.directory, hosted=os.getenv("GITHUB_ACTIONS") == "true") else 1)
     else:
         summary = gate_summary(json.loads(os.environ["NEEDS_JSON"])) if args.command == "gate" else render(args.directory)
         print(summary)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
             output.write(summary)
+        if args.command == "render" and os.getenv("GITHUB_ACTIONS") == "true" and not os.getenv("ARTIFACT_URL"):
+            sys.exit("Required test evidence upload did not return an artifact URL")

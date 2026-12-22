@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -147,6 +148,79 @@ class ResultTests(unittest.TestCase):
             with patch('results.subprocess.check_output', return_value='not json'):
                 self.assertFalse(collect(directory))
             self.assertIn('Unreadable result bundle', render(directory))
+
+    def test_old_status_counts_cannot_replace_a_missing_result(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for stage in ('prepare', 'resolve', 'unit', 'ui', 'release'):
+                (directory / f'{stage}-status.json').write_text(json.dumps({
+                    'status': 'success', 'tests': test_counts(fixture())}))
+            self.assertFalse(collect(directory))
+            self.assertIn('No result bundle', render(directory))
+
+    def test_hung_result_reader_is_bounded_and_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'SmokeResults.xcresult').mkdir()
+            with patch('results.subprocess.check_output',
+                       side_effect=subprocess.TimeoutExpired('xcresulttool', 45)) as reader:
+                self.assertFalse(collect(directory))
+            self.assertEqual(reader.call_args.kwargs['timeout'], 45)
+            self.assertIn('TimeoutExpired', render(directory))
+
+    def test_timeout_with_passing_bundle_never_passes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for stage in ('prepare', 'resolve', 'unit', 'ui', 'release'):
+                (directory / f'{stage}-status.json').write_text(json.dumps({'status': 'success'}))
+            (directory / 'ui-status.json').write_text(json.dumps({
+                'status': 'timed_out', 'exit_code': 124, 'command_exit_code': 0}))
+            for name in ('TestResults', 'SmokeResults'):
+                (directory / f'{name}.xcresult').mkdir()
+            with patch('results.subprocess.check_output', return_value=json.dumps(fixture())):
+                self.assertFalse(collect(directory))
+            summary = render(directory)
+            self.assertIn('timed_out', summary)
+            self.assertIn('Wrapper exit 124; command exit 0', summary)
+            self.assertIn('**no**', summary)
+
+    def test_only_execution_allowance_failures_are_labelled_as_such(self):
+        assertion = dict(testName="a", failureText="Timed out waiting for switch")
+        timeout = dict(testIdentifierString="Probe/testHangs()",
+                       failureText="Test exceeded execution time allowance of 12 minutes")
+        summary = fixture(failed=2, result="Failed") | {"testFailures": [assertion, timeout]}
+        self.assertEqual(test_counts(summary)["execution_timeouts"], ["Probe/testHangs()"])
+        self.assertFalse(test_counts(fixture() | {"testFailures": [timeout]})["valid_pass"])
+
+    def test_hosted_evidence_requires_same_attempt_deadline_and_commands(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            env = dict(GITHUB_ENV=str(directory / 'env'), SOURCE_SHA='head', TESTED_SHA='tested',
+                       GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1', GITHUB_JOB='app', CI_SHARD_ID='serial')
+            with patch.dict(os.environ, env), patch('results.subprocess.check_output',
+                                                     return_value=json.dumps(fixture())):
+                runner.initialize_budget(60, directory)
+                deadline = (directory / 'env').read_text().strip().split('=')[1]
+                os.environ['CI_EXECUTION_DEADLINE'] = deadline
+                for stage in ('prepare', 'resolve', 'unit', 'ui', 'release'):
+                    runner.run(stage, ['/usr/bin/true'], directory, deadline=float(deadline))
+                for name in ('TestResults', 'SmokeResults'):
+                    (directory / f'{name}.xcresult').mkdir()
+                self.assertTrue(collect(directory, hosted=True))
+                path = directory / 'ui-status.json'
+                record = json.loads(path.read_text())
+                for key, value in [('tested_sha', 'other'), ('run_attempt', '2'), ('shard', 'cards'),
+                                   ('monotonic_deadline', 0), ('exit_code', 124), ('command_exit_code', 65)]:
+                    with self.subTest(key=key):
+                        path.write_text(json.dumps(record | {key: value}))
+                        self.assertFalse(collect(directory, hosted=True))
+                        self.assertIn('inconsistent', render(directory))
+                path.write_text('{')
+                self.assertFalse(collect(directory, hosted=True))
+                self.assertIn('unreadable', render(directory))
+                path.write_text(json.dumps(record))
+                (directory / 'job-budget.json').unlink()
+                self.assertFalse(collect(directory, hosted=True))
 
     def test_running_stage_is_interrupted_not_passed(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -36,6 +36,13 @@ class HostedUISelectionTests(unittest.TestCase):
         self.assertEqual(arguments[0], 'test')
         self.assertEqual(arguments[arguments.index('-scheme') + 1], 'DailyWhiskersInteraction')
         self.assertIn('SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) CI_SMOKE_TESTING', arguments)
+        for flag, value in (('-test-timeouts-enabled', 'YES'),
+                            ('-default-test-execution-time-allowance', '720'),
+                            ('-maximum-test-execution-time-allowance', '720')):
+            self.assertEqual(arguments.count(flag), 1)
+            self.assertEqual(arguments[arguments.index(flag) + 1], value)
+        for flag in ('-retry-tests-on-failure', '-test-iterations', '-run-tests-until-failure'):
+            self.assertNotIn(flag, arguments)
         required = {'RegressionSmokeTests', 'SavedCardsTests', 'StillnessModeTests',
                     'SavedCardsLoadStateTests', 'ReminderUITests', 'MischievousCardsTests'}
         for name in sorted(required):

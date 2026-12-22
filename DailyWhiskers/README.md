@@ -755,9 +755,6 @@ portrait/landscape reachability. Their dedicated hosted simulator starts with
 Reduce Motion off; the motion test restores that system setting after exercising it.
 Hosted coverage is iPhone-only. Local iPad results and physical VoiceOver,
 interruption and energy acceptance remain separate evidence.
-The app job has a 90-minute budget for dependency resolution, both builds, the
-expanded serial UI suite, Release validation and evidence upload. This job budget
-does not extend individual test waits or relax the zero-failure/skip evidence gate.
 These classes use accessible identifiers and
 bounded state waits, without retries, credentials, email or live account changes.
 The smoke and optional auth-layout Debug commands add `CI_SMOKE_TESTING`; with `DEBUG` and
@@ -817,7 +814,55 @@ resolution, build/test, and combined seconds. Record actual measurements and run
 links in the issue/PR, not a promised speedup or a README execution journal.
 Changing the epoch safely abandons an old cache without deleting evidence.
 
-The app regression job has a 90-minute budget; smaller jobs have their own explicit timeouts.
+### UI execution limits and evidence reserve
+
+The full offline UI command sets both default and maximum XCTest execution
+allowances to **720 seconds** for every selected case. There are no exceptions.
+The [XCTest execution allowance](https://developer.apple.com/documentation/xctest/xctestcase/executiontimeallowance)
+is distinct from assertion waits. XCTest may take additional time to finalize
+diagnostics. Unit tests, including Swift Testing, share the job deadline.
+
+Calibration on Xcode 26.6 (17F113), SDK 26.5, iPhone 17 Pro / iOS 26.4.1 used
+[PR validation](https://github.com/KenWidemon/daily-whiskers/actions/runs/50932485786/job/157237467849)
+(source `fd35481`, tested `4fc0967`) and the
+[matching post-merge tree](https://github.com/KenWidemon/daily-whiskers/actions/runs/50953766228/job/157299407965)
+(`957d372`). Both ran 32 UI cases. The slowest passes took 324.289 and
+340.382 seconds. The latter run failed a separate Saved Cards assertion.
+Twelve minutes allows over twice the slower pass and nearly four minutes
+beyond a [482.905-second pass in a separate shard rehearsal](https://github.com/KenWidemon/daily-whiskers/actions/runs/46266463934/job/141357424614).
+These are limited samples. Recheck slow passing cases and stage durations
+when the inventory, runner, toolchain or partitioning changes.
+
+The serial job allows **100 minutes** from recorded checkout through unsigned
+Release. The passing PR took 78m35s. An [earlier green trunk run](https://github.com/KenWidemon/daily-whiskers/actions/runs/48044948834/job/147960309886)
+(`c3e8f1b`, before the Reminders change) took 83m50s, including 68m38s
+of UI work. This leaves 16m10s above that sample, enough for one full
+allowance plus several minutes of variation. Several slow cases can still
+exhaust the budget. Never add retries or increase assertion waits to fit it.
+
+The **115-minute** hard cap also covers checkout (3 minutes), recording the
+checkout and initializing the budget (1), process group shutdown (60 seconds
+for SIGTERM, then SIGKILL and up to 5 seconds to reap), result collection
+(2 minutes, 45 seconds per bundle), upload (5), successful cache save (1),
+summary (1) and runner overhead. Cache restore is inside execution. Preparation
+is capped at 95 minutes to leave room for that action's 5-minute cap.
+
+Initialize once per job after recording `TESTED_SHA`. Stages use a common
+monotonic deadline and record the source, checkout, run, attempt, job and
+`CI_SHARD_ID` (`serial` here). A future split must use a separate budget
+and unique identity for each job, retain both UI allowances and require
+every producer's matching evidence. Recalibrate those budgets independently.
+
+On budget exhaustion the wrapper exits 124 even if its command handles
+termination and exits zero. Further commands cannot start. Interruptions,
+XCTest failures, missing or inconsistent evidence and failed uploads all
+fail validation. Inspect `job-budget.json`, stage status files, logs and
+result bundles together. A stalled console can truncate the live copy
+while the file continues recording. For a deliberate timeout check, use
+an isolated synthetic case and slow positive control. Verify the named
+XCTest failure and readable upload separately from a short job deadline
+that rejects a later stage. Keep probes out of required test selection.
+
 Concurrency cancels superseded runs for the same PR/ref. Logs, timing summaries,
 and `.xcresult` bundles are uploaded when available, including failure paths,
 with 30-day retention. This gives investigation and acceptance reviews more time
