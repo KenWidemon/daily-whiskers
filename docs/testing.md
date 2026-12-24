@@ -83,7 +83,12 @@ cleanup-pending persistence through denied hidden queues, ineffective removal,
 repeat refresh/restart, authorized cleanup, and sampled authorization races.
 Test migrated OFF with retired/exposure-only history and `clearDelivered=false`,
 including owned delivered IDs; ON must also reject retired delivered IDs during
-cleanup verification. Missing/null legacy state must not imply never-scheduled.
+cleanup verification. Advance the date with an original delivered alert retained
+and a future request missing. On reopen, verify actual additions at the new
+horizon end, preserved exposure for missing dates, and no replay on repeat
+refresh. Compare with the same queue after dismissing the alert. Explicit OFF
+cleanup must still block refill while any owned alert remains. Missing/null
+legacy state must not imply never-scheduled.
 Test failures before and after the clearing save commits, preserving unrelated
 notifications, exposures and no-replay behavior. v3 journals must be rejected by
 the frozen v1/v2 reader. Check warning wording for saved ON/OFF and both denied
@@ -669,8 +674,10 @@ Motion-positive tests fail clearly if it is on; they never change OS settings.
 
 Rendered checks cover live app-preference changes on the mounted daily card and
 motion resumption, with the actual system setting verified off. The full
-content viewport is sampled, excluding toolbar/status/fixture controls, with
-app-off/system-off positive controls on each tested device and on Sign In.
+content viewport is sampled, excluding toolbar/status/fixture controls. A
+full-viewport accessibility Toolbar wrapper with only full-viewport Other
+descendants is not a visible edge bar; real bars still constrain the region.
+Use app-off/system-off positive controls on each tested device and on Sign In.
 A failed positive control fails the test; a region that sees no animation cannot
 pass as evidence of stillness. Three separated frames check visible changes only:
 pixel equality cannot prove that timelines stopped or that power use decreased.

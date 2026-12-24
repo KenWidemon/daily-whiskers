@@ -92,6 +92,12 @@ private actor ReminderFakeCenter: ReminderNotificationClient {
         if pendingReads == extraSnapshotRead, let extraSnapshot { result.append(extraSnapshot) }
         return result
     }
+    func deliverDue(through date: Date) {
+        let due = ids.filter { id in targets[id].map { $0.date <= date } == true }
+        shown.formUnion(due)
+        ids.subtract(due)
+    }
+
     func override(_ request: ReminderPendingRequest) { overrides[request.id] = request }
 
     func delivered() -> Set<String> { hideWhileDenied && permission == .denied ? [] : shown }
@@ -149,7 +155,7 @@ private actor ReminderFakeCenter: ReminderNotificationClient {
 
 @Suite("Daily reminder calendar and recovery", .serialized)
 struct ReminderTests {
-    private func engine(_ store: ReminderMemoryStore, _ center: ReminderFakeCenter,
+    private func engine(_ store: any ReminderJournalStore, _ center: ReminderFakeCenter,
                         _ clock: ReminderTestClock, budget: Int = 32) -> ReminderScheduler {
         ReminderScheduler(client: center, store: store, now: { clock.date }, zone: { clock.zone }, pendingBudget: budget)
     }
@@ -368,13 +374,105 @@ struct ReminderTests {
         #expect(await center.adds.count == 14)
     }
 
-    @Test func exhaustedQueueRefillsOnlyFutureDatesAndSerializedCallsDoNotDuplicate() async {
+    @MainActor @Test(arguments: [false, true])
+    func reopenRefillsNewHorizonDateWithoutReplayingMissingRequest(retainAlert: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = FileReminderJournalStore(directory: directory)
+        let center = ReminderFakeCenter(), clock = ReminderTestClock()
+        let model = ReminderModel(scheduler: engine(store, center, clock))
+        await model.send(.enable(true))
+        let originals = try #require(try store.load()).entries
+        #expect(originals.map(\.target.day) == ReminderCalendar.labels(start: "2027-01-10", count: 14))
+        let first = try #require(originals.first)
+        let missing = try #require(originals.first { $0.target.day == "2027-01-17" })
+
+        // Let the original request fire. One other request disappears without a receipt.
+        clock.date = instant("2027-01-11T12:00:00Z")
+        await center.deliverDue(through: clock.date)
+        #expect(await center.shown == [first.id])
+        if !retainAlert { await center.removeDelivered([first.id]) }
+        await center.removePending([missing.id])
+
+        // DailyWhiskersView sends this command on launch and on return to active.
+        let reopened = ReminderModel(scheduler: engine(store, center, clock))
+        await reopened.send(.refresh)
+        let added = await center.adds.dropFirst(originals.count).map(\.day)
+        #expect(added == ["2027-01-24"])
+        #expect(reopened.status.cleanupPending == retainAlert)
+        #expect(await center.ids.contains(missing.id) == false)
+        let restored = try #require(try store.load())
+        let end = try #require(restored.entries.first { $0.target.day == "2027-01-24" })
+        #expect(await center.ids.contains(end.id))
+        #expect(reopened.status.coverageEnd == end.target.date)
+        #expect(restored.exposures.contains { $0.day == missing.target.day })
+        #expect(restored.exposures.contains { $0.day == first.target.day })
+        #expect(await center.shown.contains(first.id) == retainAlert)
+        await reopened.send(.refresh)
+        #expect(await center.adds.count == originals.count + 1)
+
+        // The delivered ID is already retired on the next day's foreground refresh.
+        clock.date = instant("2027-01-12T12:00:00Z")
+        await center.deliverDue(through: clock.date)
+        await reopened.send(.refresh)
+        #expect(await center.adds.dropFirst(originals.count).map(\.day) == ["2027-01-24", "2027-01-25"])
+        #expect(await center.shown.contains(first.id) == retainAlert)
+    }
+
+    @Test(arguments: [false, true])
+    func retainedAlertRequiresKnownRetiredIDAndMatchingExposure(knownID: Bool) async throws {
+        let store = ReminderMemoryStore(), center = ReminderFakeCenter(), clock = ReminderTestClock()
+        let target = try #require(ReminderCalendar.resolve(day: "2027-01-09", zone: clock.zone, time: ReminderTime()))
+        let retired = ReminderEntry(id: ReminderRequest.prefix + "old", target: target, phase: .cancelling)
+        var journal = ReminderJournal()
+        journal.enabled = true
+        journal.retired = [retired]
+        // Either the retired ID has no exposure (possible after early removal),
+        // or an exposure exists but the delivered ID has no matching provenance.
+        if !knownID { journal.remember(retired, through: target.date) }
+        store.value = journal
+        let deliveredID = knownID ? retired.id : ReminderRequest.prefix + "unknown"
+        await center.seed([], shown: [deliveredID])
+        let result = await engine(store, center, clock).submit(.refresh)
+        #expect(result.cleanupPending && result.queued == 0)
+        #expect(await center.adds.isEmpty)
+        #expect(await center.shown == [deliveredID])
+        #expect(store.value?.retired == journal.retired && store.value?.exposures == journal.exposures)
+    }
+
+    @Test func explicitOffCleanupStillBlocksRefillAfterReenable() async {
+        let store = ReminderMemoryStore(), center = ReminderFakeCenter(), clock = ReminderTestClock()
+        let scheduler = engine(store, center, clock)
+        _ = await scheduler.submit(.enable(true))
+        clock.date = instant("2027-01-11T12:00:00Z")
+        await center.deliverDue(through: clock.date)
+        #expect(await center.shown.count == 1)
+        await center.configure(holdDeliveredRemoval: true)
+        let off = await scheduler.submit(.enable(false))
+        #expect(!off.enabled && off.cleanupPending)
+        let restarted = engine(store, center, clock)
+        #expect(await restarted.submit(.refresh).enabled == false)
+        let on = await restarted.submit(.enable(true))
+        #expect(on.enabled && on.cleanupPending && store.value?.clearDelivered == true)
+        #expect(await center.adds.count == 14)
+        await center.configure(holdDeliveredRemoval: false)
+        let cleaned = await restarted.submit(.refresh)
+        #expect(!cleaned.cleanupPending && store.value?.clearDelivered == false)
+        #expect(await center.shown.isEmpty)
+        #expect(await center.adds.dropFirst(14).contains { $0.day == "2027-01-24" })
+    }
+
+    @Test(arguments: [false, true])
+    func exhaustedQueueRefillsOnlyFutureDatesAndSerializedCallsDoNotDuplicate(retainAlerts: Bool) async {
         let store = ReminderMemoryStore(), center = ReminderFakeCenter(), clock = ReminderTestClock()
         let scheduler = engine(store, center, clock)
         _ = await scheduler.submit(.enable(true))
         clock.date = instant("2027-01-28T12:00:00Z")
-        await center.seed([])
+        await center.deliverDue(through: clock.date)
+        #expect(await center.shown.count == 14)
+        if !retainAlerts { await center.removeDelivered(await center.shown) }
         let result = await scheduler.submit(.refresh)
+        #expect(await center.adds.dropFirst(14).map(\.day) == ReminderCalendar.labels(start: "2027-01-29", count: 13))
         #expect(result.queued == 13) // Unobserved possible presentations conservatively cover today.
         #expect(store.value?.entries.first?.target.day == "2027-01-29")
         let count = await center.adds.count
