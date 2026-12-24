@@ -674,8 +674,10 @@ Motion-positive tests fail clearly if it is on; they never change OS settings.
 
 Rendered checks cover live app-preference changes on the mounted daily card and
 motion resumption, with the actual system setting verified off. The full
-content viewport is sampled, excluding toolbar/status/fixture controls, with
-app-off/system-off positive controls on each tested device and on Sign In.
+content viewport is sampled, excluding toolbar/status/fixture controls. A
+full-viewport accessibility Toolbar wrapper with only full-viewport Other
+descendants is not a visible edge bar; real bars still constrain the region.
+Use app-off/system-off positive controls on each tested device and on Sign In.
 A failed positive control fails the test; a region that sees no animation cannot
 pass as evidence of stillness. Three separated frames check visible changes only:
 pixel equality cannot prove that timelines stopped or that power use decreased.
