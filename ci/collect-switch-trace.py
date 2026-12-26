@@ -1,0 +1,132 @@
+"""Collect opted-in switch traces while XCTest is alive; never read app databases."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+BUILD = Path("build")
+STATUS = BUILD / "switch-trace-status.txt"
+OUT = BUILD / "switch-trace.txt"
+LOG = BUILD / "switch-trace-capture.log"
+BUNDLE = "com.example.kenwidemon.dailywhiskers"
+METHODS = ("testShadowRevealOptOutRelaunchSavingSharingAndToday",
+           "testStillnessLiveAndLargestTextPortraitLandscape")
+UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+FILE = re.compile(rf"({UUID})-({UUID})\.txt")
+RECORD = re.compile(rf"([0-9]+\.[0-9]+) uptime=[0-9]+(?:\.[0-9]+)? fixture=({UUID}) pid=[0-9]+ test=([^\r\n]+?) event=(load\.begin|load\.complete|load\.error|binding\.set|save\.request|save\.guard\.rejected|save\.begin|save\.end|save\.state\.updated|save\.error|repository\.begin|repository\.commit)(?: [A-Za-z0-9_.=<> -]+)?")
+def command(*args):
+    return subprocess.run(["xcrun", "simctl", *args], capture_output=True,
+                          text=True, timeout=15)
+def devices():
+    result = command("list", "devices", "--json")
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip()[:500])
+    return [(runtime, d) for runtime, group in json.loads(result.stdout)["devices"].items()
+            for d in group]
+def validate(path, start):
+    match = FILE.fullmatch(path.name)
+    if path.is_symlink() or not match or not path.is_file() or path.stat().st_size > 2048:
+        raise ValueError("Unexpected trace file")
+    line = path.read_text(encoding="utf-8").strip()
+    rec = RECORD.fullmatch(line)
+    if not rec or rec[2].lower() != match[1].lower() or sum(m in rec[3] for m in METHODS) != 1:
+        raise ValueError("Unexpected trace record")
+    if float(rec[1]) < start - 1:
+        return None
+    return line
+def ready(lines):
+    for method in METHODS:
+        subset = [line for line in lines if method in line]
+        if not any("event=load.complete" in line for line in subset):
+            raise ValueError(f"Missing readiness trace for {method}")
+    control = [line for line in lines if METHODS[0] in line]
+    for marker in ("event=binding.set", "event=repository.commit", "event=save.state.updated"):
+        if not any(marker in line for line in control):
+            raise ValueError(f"Positive control trace missing {marker}")
+
+def run(argv):
+    BUILD.mkdir(exist_ok=True)
+    STATUS.write_text("INCONCLUSIVE: live collection has not completed.\n")
+    OUT.write_text("")
+    with LOG.open("w") as log:
+        def report(message):
+            log.write(f"{time.time():.3f} {message}\n")
+            log.flush()
+        sim = os.environ.get("SIMULATOR_ID", "").strip()
+        if not re.fullmatch(UUID, sim):
+            raise ValueError("Missing or invalid selected simulator")
+        before = devices()
+        original = [(runtime, d) for runtime, d in before if d["udid"] == sim]
+        if len(original) != 1:
+            raise ValueError("Selected simulator was not found")
+        runtime, selected = original[0]
+        known = {d["udid"] for _, d in before}
+        clone = re.compile(r"Clone [0-9]+ of " + re.escape(selected["name"]))
+        report(f"selected {sim} {runtime} {selected['name']}")
+        start = time.time()
+        records = {}
+        seen = set()
+        error = None
+        process = subprocess.Popen(argv)
+        try:
+            while process.poll() is None:
+                try:
+                    for device_runtime, d in devices():
+                        uid = d["udid"]
+                        if (device_runtime != runtime or d["state"] != "Booted"
+                            or not (uid == sim or (uid not in known and clone.fullmatch(d["name"])))):
+                            continue
+                        if uid not in seen:
+                            report(f"observed candidate {uid} {d['name']}")
+                            seen.add(uid)
+                        result = command("get_app_container", uid, BUNDLE, "data")
+                        if result.returncode:
+                            report(f"container lookup {uid} exit={result.returncode}: {result.stderr.strip()[:500]}")
+                            continue
+                        output = result.stdout.strip()
+                        if not output or not Path(output).is_absolute():
+                            report(f"invalid container response {uid}")
+                            continue
+                        folder = Path(output) / "Documents" / "SwitchTrace"
+                        if folder.is_symlink():
+                            raise ValueError("Unexpected trace directory symlink")
+                        for path in sorted(folder.glob("*.txt")):
+                            if path.name in records:
+                                continue
+                            line = validate(path, start)
+                            if line is not None:
+                                if len(records) >= 4096:
+                                    raise ValueError("Trace record limit exceeded")
+                                records[path.name] = line
+                                report(f"captured {uid} {path.name}")
+                        ordered = sorted(records.values(), key=lambda line: float(line.split(" ", 1)[0]))
+                        OUT.write_text("\n".join(ordered) + ("\n" if ordered else ""), encoding="utf-8")
+                except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+                    report(f"transient capture error: {type(exc).__name__}: {str(exc)[:500]}")
+                except ValueError as exc:
+                    error = exc
+                    report(f"invalid trace: {exc}")
+                    break
+                time.sleep(1)
+        finally:
+            code = process.wait()
+        if error:
+            raise error
+        ready(records.values())
+        STATUS.write_text("Captured both methods live; positive control checks present.\n")
+        report(f"xctest exit={code}; unique records={len(records)}")
+        return code
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) < 2:
+            raise ValueError("Missing XCTest command")
+        sys.exit(run(sys.argv[1:]))
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        BUILD.mkdir(exist_ok=True)
+        STATUS.write_text(f"INCONCLUSIVE live trace collection: {type(exc).__name__}: {exc}\n")
+        print(STATUS.read_text(), file=sys.stderr)
+        sys.exit(1)

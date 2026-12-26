@@ -127,6 +127,9 @@ actor CardRepository {
     }
 
     func setMischiefEnabled(_ enabled: Bool, clock: MischiefClock = .now()) throws {
+#if DEBUG && CI_SMOKE_TESTING
+        CISmokeMode.recordSwitchTrace("repository.begin requested=\(enabled)")
+#endif
         try open()
         try transaction {
             var state = try mischiefState()
@@ -134,6 +137,9 @@ actor CardRepository {
             state.enabled = enabled
             try writeMischief(state)
         }
+#if DEBUG && CI_SMOKE_TESTING
+        CISmokeMode.recordSwitchTrace("repository.commit enabled=\(enabled)")
+#endif
         mischiefObservation = clock
     }
 

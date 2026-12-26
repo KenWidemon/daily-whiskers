@@ -10,6 +10,7 @@ final class MischievousCardsTests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
         app = XCUIApplication()
         app.launchEnvironment["DW_MISCHIEF_TEST_ID"] = UUID().uuidString
+        app.launchEnvironment["DW_SWITCH_TRACE"] = name
         app.launchEnvironment["DW_STILLNESS_TEST_ID"] = UUID().uuidString
         app.launchArguments = ["--ci-smoke", "--ci-smoke-mischief-fixture", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryL"]
         app.launch()

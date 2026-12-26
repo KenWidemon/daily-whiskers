@@ -15,6 +15,9 @@ struct MischievousCardsSettingsView: View {
             Form {
                 Section {
                     Toggle("Mischievous Cards", isOn: Binding(get: { enabled }, set: { value in
+#if DEBUG && CI_SMOKE_TESTING
+                        CISmokeMode.recordSwitchTrace("binding.set requested=\(value) enabled=\(enabled) loaded=\(loaded) saving=\(saving)")
+#endif
                         Task { await save(value) }
                     }))
                     .disabled(!loaded || saving)
@@ -57,11 +60,20 @@ struct MischievousCardsSettingsView: View {
 
     private func load() async {
         guard !saving else { return }
+#if DEBUG && CI_SMOKE_TESTING
+        CISmokeMode.recordSwitchTrace("load.begin")
+#endif
         do {
             enabled = try await CardRepository.shared.mischiefState().enabled
             loaded = true
             error = nil
+#if DEBUG && CI_SMOKE_TESTING
+            CISmokeMode.recordSwitchTrace("load.complete enabled=\(enabled)")
+#endif
         } catch {
+#if DEBUG && CI_SMOKE_TESTING
+            CISmokeMode.recordSwitchTrace("load.error type=\(type(of: error))")
+#endif
             loaded = false
             retry = .load
             showingError = true
@@ -70,14 +82,36 @@ struct MischievousCardsSettingsView: View {
     }
 
     private func save(_ value: Bool) async {
-        guard loaded, !saving else { return }
+#if DEBUG && CI_SMOKE_TESTING
+        CISmokeMode.recordSwitchTrace("save.request requested=\(value) loaded=\(loaded) saving=\(saving)")
+#endif
+        guard loaded, !saving else {
+#if DEBUG && CI_SMOKE_TESTING
+            CISmokeMode.recordSwitchTrace("save.guard.rejected")
+#endif
+            return
+        }
         saving = true
-        defer { saving = false }
+#if DEBUG && CI_SMOKE_TESTING
+        CISmokeMode.recordSwitchTrace("save.begin")
+#endif
+        defer {
+            saving = false
+#if DEBUG && CI_SMOKE_TESTING
+            CISmokeMode.recordSwitchTrace("save.end enabled=\(enabled)")
+#endif
+        }
         do {
             try await CardRepository.shared.setMischiefEnabled(value)
             enabled = value
             error = nil
+#if DEBUG && CI_SMOKE_TESTING
+            CISmokeMode.recordSwitchTrace("save.state.updated enabled=\(enabled)")
+#endif
         } catch {
+#if DEBUG && CI_SMOKE_TESTING
+            CISmokeMode.recordSwitchTrace("save.error type=\(type(of: error))")
+#endif
             retry = .save(value)
             showingError = true
             self.error = "The change couldn't be saved. Your previous preference is still in effect. Please try again."

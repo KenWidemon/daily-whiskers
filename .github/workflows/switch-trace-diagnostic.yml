@@ -1,0 +1,82 @@
+name: "#149 isolated switch trace"
+
+on:
+  push:
+    branches: [codex/rc149-live-trace-20261226]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dw-149-live-trace-20261226
+  cancel-in-progress: false
+
+jobs:
+  trace:
+    if: github.ref == 'refs/heads/codex/rc149-live-trace-20261226'
+    name: Two focused switch methods (diagnostic only)
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify isolated source and pinned toolchain
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/codex/rc149-live-trace-20261226
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 71d9e4e091003db9259ef56a32cebadd8237e02a
+          mkdir -p build
+          git rev-parse HEAD HEAD^ HEAD^{tree} > build/source-identity.txt
+          python3 ci/run-stage.py prepare bash ci/prepare-app.sh
+      - name: Restore locked dependencies (read only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode-26.6-17F113-iphonesimulator-26.5-${{ hashFiles('DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-v2
+      - name: Resolve locked dependencies
+        id: resolve
+        run: python3 ci/run-stage.py resolve bash ci/test-app.sh resolve
+      - name: Run positive control and failing method once
+        id: focused
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ci/run-stage.py switch-ui python3 ci/collect-switch-trace.py xcodebuild test \
+            -project DailyWhiskers.xcodeproj -scheme DailyWhiskersInteraction -configuration Debug \
+            -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/build/SourcePackages" \
+            -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution CODE_SIGNING_ALLOWED=NO \
+            'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) CI_SMOKE_TESTING' \
+            -only-testing:DailyWhiskersUITests/MischievousCardsTests/testShadowRevealOptOutRelaunchSavingSharingAndToday \
+            -only-testing:DailyWhiskersUITests/MischievousCardsTests/testStillnessLiveAndLargestTextPortraitLandscape \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID,arch=arm64" \
+            -derivedDataPath build/SmokeDerivedData -resultBundlePath build/SwitchResults.xcresult \
+            -parallel-testing-enabled NO
+          cmp DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved "$RUNNER_TEMP/Package.resolved.expected"
+      - name: Validate live trace result
+        if: always()
+        shell: bash
+        run: |
+          test -f build/switch-trace-status.txt || { mkdir -p build; echo "INCONCLUSIVE: XCTest did not start" > build/switch-trace-status.txt; exit 1; }
+          grep -Fx "Captured both methods live; positive control checks present." build/switch-trace-status.txt
+      - name: Retain diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dw-149-switch-trace
+          path: |
+            build/SwitchResults.xcresult
+            build/switch-trace.txt
+            build/switch-trace-status.txt
+            build/source-identity.txt
+            build/*.log
+            build/*-status.json
+            build/toolchain.txt
+          retention-days: 30
+          if-no-files-found: warn

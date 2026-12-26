@@ -35,6 +35,27 @@ enum CISmokeMode {
             .appendingPathComponent("MischiefFixtures/" + id.uuidString).appendingPathComponent("cards.sqlite")
     }
 
+    // Temporary #149 diagnostic: per-event evidence in a disposable fixture only.
+    // No UI, preference, test retry, persistent user data, or release behavior changes.
+    static func recordSwitchTrace(_ event: String) {
+        guard let test = ProcessInfo.processInfo.environment["DW_SWITCH_TRACE"],
+              !test.isEmpty, mischiefFixtureURL != nil,
+              let rawID = ProcessInfo.processInfo.environment["DW_MISCHIEF_TEST_ID"],
+              let id = UUID(uuidString: rawID) else { return }
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let timestamp = Date().timeIntervalSince1970
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SwitchTrace", isDirectory: true)
+        let line = "\(timestamp) uptime=\(uptime) fixture=\(id.uuidString) pid=\(ProcessInfo.processInfo.processIdentifier) test=\(test) event=\(event)\n"
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent("\(id.uuidString)-\(UUID().uuidString).txt")
+            try line.write(to: file, atomically: true, encoding: .utf8)
+        } catch {
+            print("DW_SWITCH_TRACE_WRITE_FAILED")
+        }
+    }
+
     static var mischiefFixtureSeed: String? {
         guard mischiefFixtureURL != nil else { return nil }
         let day = BonusDay(date: Date()).key
