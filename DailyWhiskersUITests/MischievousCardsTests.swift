@@ -39,13 +39,69 @@ final class MischievousCardsTests: XCTestCase {
         let toggle = app.switches[id]
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: toggle)], timeout: 10), .completed)
-        if (toggle.value as? String == "1") != on {
+        guard let initial = toggle.value as? String, initial == "0" || initial == "1" else {
+            XCTFail("Unexpected switch value for \(id)")
+            return
+        }
+        let expected = on ? "1" : "0"
+        if initial != expected {
             let control = toggle.switches.firstMatch
             XCTAssertTrue(control.waitForExistence(timeout: 5))
             XCTAssertTrue(control.isHittable)
             control.press(forDuration: 0.15)
         }
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", on ? "1" : "0"), object: toggle)], timeout: 10), .completed)
+        XCTAssertTrue(observeSwitch(id, expected: expected, timeout: 10),
+                      "Both the switch row and native control must report \(expected) within the original 10-second window")
+    }
+
+    // Re-resolve the two AX queries on each sample rather than relying on the
+    // predicate wait's evaluation of a previously resolved XCUIElement.
+    // Never retry the press or accept a late successful read.
+    private func observeSwitch(_ id: String, expected: String, timeout: TimeInterval) -> Bool {
+        let start = ProcessInfo.processInfo.systemUptime
+        let deadline = start + timeout
+        var samples = [String]()
+        defer {
+            let evidence = XCTAttachment(string: samples.joined(separator: "\n"))
+            evidence.name = "Switch observation \(id) expected \(expected)"
+            evidence.lifetime = .keepAlways
+            add(evidence)
+        }
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            let row = app.switches[id]
+            let rowValue = row.value as? String
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                samples.append("Row sample exceeded deadline: \(rowValue ?? "nil")")
+                return false
+            }
+            // Avoid unnecessary AX calls when the row has not reached the target.
+            if rowValue == expected {
+                let nativeValue = app.switches[id].switches.firstMatch.value as? String
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                samples.append("t=\(elapsed) row=\(rowValue ?? "nil") native=\(nativeValue ?? "nil")")
+                if elapsed <= timeout && nativeValue == expected { return true }
+            } else {
+                samples.append("t=\(ProcessInfo.processInfo.systemUptime - start) row=\(rowValue ?? "nil")")
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 { Thread.sleep(forTimeInterval: min(0.15, remaining)) }
+        }
+        return false
+    }
+
+    // Local experiment: prove the oracle rejects a genuinely unchanged switch
+    // in both directions; then prove a single real press changes it.
+    func testSwitchObservationRejectsUnchangedState() {
+        for (label, id) in [("Mischievous Cards", "mischief-toggle"), ("Stillness Mode", "stillness-toggle")] {
+            openSetting(label)
+            XCTAssertTrue(app.switches[id].waitForExistence(timeout: 10))
+            XCTAssertTrue(observeSwitch(id, expected: "0", timeout: 10))
+            XCTAssertFalse(observeSwitch(id, expected: "1", timeout: 10))
+            setToggle(id, true)
+            XCTAssertFalse(observeSwitch(id, expected: "0", timeout: 10))
+            setToggle(id, false)
+            app.buttons["Done"].tap()
+        }
     }
     private func openBonus() {
         app.buttons["card-menu"].tap(); app.buttons["Open Bonus Card"].tap()

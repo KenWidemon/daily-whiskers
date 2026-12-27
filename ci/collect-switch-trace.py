@@ -13,7 +13,8 @@ OUT = BUILD / "switch-trace.txt"
 LOG = BUILD / "switch-trace-capture.log"
 BUNDLE = "com.example.kenwidemon.dailywhiskers"
 METHODS = ("testShadowRevealOptOutRelaunchSavingSharingAndToday",
-           "testStillnessLiveAndLargestTextPortraitLandscape")
+           "testStillnessLiveAndLargestTextPortraitLandscape",
+           "testSwitchObservationRejectsUnchangedState")
 UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 FILE = re.compile(rf"({UUID})-({UUID})\.txt")
 RECORD = re.compile(rf"([0-9]+\.[0-9]+) uptime=[0-9]+(?:\.[0-9]+)? fixture=({UUID}) pid=[0-9]+ test=([^\r\n]+?) event=(load\.begin|load\.complete|load\.error|binding\.set|save\.request|save\.guard\.rejected|save\.begin|save\.end|save\.state\.updated|save\.error|repository\.begin|repository\.commit)(?: [A-Za-z0-9_.=<> -]+)?")
@@ -116,7 +117,7 @@ def run(argv):
         if error:
             raise error
         ready(records.values())
-        STATUS.write_text("Captured both methods live; positive control checks present.\n")
+        STATUS.write_text("Captured all three methods live; positive control checks present.\n")
         report(f"xctest exit={code}; unique records={len(records)}")
         return code
 
