@@ -71,10 +71,21 @@ def run(argv):
         records = {}
         seen = set()
         error = None
+        next_sample = 0.0
         process = subprocess.Popen(argv)
         try:
             while process.poll() is None:
                 try:
+                    if time.monotonic() >= next_sample:
+                        next_sample = time.monotonic() + 20
+                        report(f"load averages {os.getloadavg()}")
+                        try:
+                            stats = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=3)
+                            for line in stats.stdout.splitlines():
+                                if line.startswith(("Pages free:", "Pageouts:", "Swapouts:", "Pages occupied by compressor:")):
+                                    report(line)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            report(f"resource sample unavailable: {type(exc).__name__}")
                     for device_runtime, d in devices():
                         uid = d["udid"]
                         if (device_runtime != runtime or d["state"] != "Booted"

@@ -39,70 +39,93 @@ final class MischievousCardsTests: XCTestCase {
         let toggle = app.switches[id]
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: toggle)], timeout: 10), .completed)
-        guard let initial = toggle.value as? String, initial == "0" || initial == "1" else {
-            XCTFail("Unexpected switch value for \(id)")
+        // Each fixture requests an actual transition, never a no-op.
+        guard toggle.value as? String == (on ? "0" : "1") else {
+            XCTFail("Expected the opposite starting value for \(id)")
             return
         }
-        let expected = on ? "1" : "0"
-        if initial != expected {
-            let control = toggle.switches.firstMatch
-            XCTAssertTrue(control.waitForExistence(timeout: 5))
-            XCTAssertTrue(control.isHittable)
-            control.press(forDuration: 0.15)
-        }
-        XCTAssertTrue(observeSwitch(id, expected: expected, timeout: 10),
-                      "Both the switch row and native control must report \(expected) within the original 10-second window")
+        let control = toggle.switches.firstMatch
+        XCTAssertTrue(control.waitForExistence(timeout: 5))
+        XCTAssertTrue(control.isHittable)
+        control.press(forDuration: 0.15)
+        XCTAssertTrue(waitForSwitch(id, expected: on ? "1" : "0"),
+                      "\(id) row and native control did not agree on the target within 10 seconds")
     }
 
-    // Re-resolve the two AX queries on each sample rather than relying on the
-    // predicate wait's evaluation of a previously resolved XCUIElement.
-    // Never retry the press or accept a late successful read.
-    private func observeSwitch(_ id: String, expected: String, timeout: TimeInterval) -> Bool {
-        let start = ProcessInfo.processInfo.systemUptime
-        let deadline = start + timeout
-        var samples = [String]()
+    // Read both values in one fresh AX snapshot. An AX call can itself outlast
+    // the wait, so check the monotonic deadline after extracting both values.
+    private func waitForSwitch(_ id: String, expected: String) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        let start = deadline - 10
+        observations.removeAll()
         defer {
-            let evidence = XCTAttachment(string: samples.joined(separator: "\n"))
-            evidence.name = "Switch observation \(id) expected \(expected)"
+            let log = observations.map { "elapsed=\($0.elapsed) row=\($0.row ?? "?") native=\($0.native.map { $0 ?? "?" })" }.joined(separator: "\n")
+            let evidence = XCTAttachment(string: log)
+            evidence.name = "Switch snapshot \(id) expected \(expected)"
             evidence.lifetime = .keepAlways
             add(evidence)
+            print("DW149 sample id=\(id) expected=\(expected) count=\(observations.count) first=\(observations.first?.elapsed ?? -1) last=\(observations.last?.elapsed ?? -1)")
         }
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            let row = app.switches[id]
-            let rowValue = row.value as? String
-            guard ProcessInfo.processInfo.systemUptime < deadline else {
-                samples.append("Row sample exceeded deadline: \(rowValue ?? "nil")")
-                return false
-            }
-            // Avoid unnecessary AX calls when the row has not reached the target.
-            if rowValue == expected {
-                let nativeValue = app.switches[id].switches.firstMatch.value as? String
-                let elapsed = ProcessInfo.processInfo.systemUptime - start
-                samples.append("t=\(elapsed) row=\(rowValue ?? "nil") native=\(nativeValue ?? "nil")")
-                if elapsed <= timeout && nativeValue == expected { return true }
-            } else {
-                samples.append("t=\(ProcessInfo.processInfo.systemUptime - start) row=\(rowValue ?? "nil")")
-            }
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            if remaining > 0 { Thread.sleep(forTimeInterval: min(0.15, remaining)) }
+        func matches() -> Bool {
+            guard ProcessInfo.processInfo.systemUptime < deadline,
+                  let row = try? self.app.switches[id].snapshot(),
+                  row.identifier == id, row.elementType == .switch else { return false }
+            let native = row.children.filter { $0.elementType == .switch }.map { $0.value as? String }
+            let result = Self.switchMatches(row: row.value as? String, native: native, expected: expected, before: deadline)
+            self.observations.append((row.value as? String, native, ProcessInfo.processInfo.systemUptime - start))
+            return result
         }
-        return false
+        if matches() { return true }
+        let update = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in matches() }, object: nil)
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { return false }
+        return XCTWaiter.wait(for: [update], timeout: remaining) == .completed
     }
 
-    // Local experiment: prove the oracle rejects a genuinely unchanged switch
-    // in both directions; then prove a single real press changes it.
+    private static func switchMatches(row: String?, native: [String?], expected: String, before deadline: TimeInterval) -> Bool {
+        row == expected && native == [expected] && ProcessInfo.processInfo.systemUptime < deadline
+    }
+
+    // Diagnostic-only controls. A missing or late reading cannot prove unchanged state.
+    private var observations: [(row: String?, native: [String?], elapsed: TimeInterval)] = []
+
     func testSwitchObservationRejectsUnchangedState() {
         for (label, id) in [("Mischievous Cards", "mischief-toggle"), ("Stillness Mode", "stillness-toggle")] {
             openSetting(label)
             XCTAssertTrue(app.switches[id].waitForExistence(timeout: 10))
-            XCTAssertTrue(observeSwitch(id, expected: "0", timeout: 10))
-            XCTAssertFalse(observeSwitch(id, expected: "1", timeout: 10))
-            setToggle(id, true)
-            XCTAssertFalse(observeSwitch(id, expected: "0", timeout: 10))
-            setToggle(id, false)
+            XCTAssertTrue(waitForSwitch(id, expected: "0"))
+            for initial in ["0", "1"] {
+                let target = initial == "0" ? "1" : "0"
+                let start = ProcessInfo.processInfo.systemUptime
+                XCTAssertFalse(waitForSwitch(id, expected: target))
+                let elapsed = ProcessInfo.processInfo.systemUptime - start
+                let timely = observations.filter { $0.elapsed < 10 }
+                XCTAssertGreaterThanOrEqual(elapsed, 10, "Unchanged control must exercise the full observation period")
+                XCTAssertFalse(timely.isEmpty, "An unavailable or late AX read is inconclusive")
+                XCTAssertTrue(observations.allSatisfy { $0.row == initial && $0.native == [initial] })
+                print("DW149 control id=\(id) unchanged=\(initial) rejected=\(target) timely=\(timely.count) elapsed=\(elapsed)")
+                setToggle(id, target == "1")
+            }
             app.buttons["Done"].tap()
         }
     }
+
+    func testSwitchObservationRejectsWrongAndLateSamples() {
+        for expected in ["0", "1"] {
+            let wrong = expected == "1" ? "0" : "1"
+            let future = ProcessInfo.processInfo.systemUptime + 10
+            XCTAssertTrue(Self.switchMatches(row: expected, native: [expected], expected: expected, before: future))
+            for (row, native) in [(wrong as String?, [wrong] as [String?]), (wrong, [expected]), (expected, [wrong]),
+                                  (nil, [expected]), (expected, []), (expected, [nil]), (expected, [expected, expected]),
+                                  ("invalid", [expected]), (expected, ["invalid"])] {
+                XCTAssertFalse(Self.switchMatches(row: row, native: native, expected: expected, before: future))
+            }
+            let expired = ProcessInfo.processInfo.systemUptime - 0.01
+            XCTAssertFalse(Self.switchMatches(row: expected, native: [expected], expected: expected, before: expired))
+            print("DW149 control expected=\(expected) valid=1 wrong-or-invalid=9 late=1")
+        }
+    }
+
     private func openBonus() {
         app.buttons["card-menu"].tap(); app.buttons["Open Bonus Card"].tap()
         XCTAssertTrue(element("bonus-card-quote").waitForExistence(timeout: 15))
