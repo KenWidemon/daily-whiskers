@@ -1,6 +1,7 @@
 """Collect opted-in switch traces while XCTest is alive; never read app databases."""
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
 import subprocess
@@ -18,7 +19,11 @@ METHODS = ("testShadowRevealOptOutRelaunchSavingSharingAndToday",
 UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
 FILE = re.compile(rf"({UUID})-({UUID})\.txt")
 RECORD = re.compile(rf"([0-9]+\.[0-9]+) uptime=[0-9]+(?:\.[0-9]+)? fixture=({UUID}) pid=[0-9]+ test=([^\r\n]+?) event=(load\.begin|load\.complete|load\.error|binding\.set|save\.request|save\.guard\.rejected|save\.begin|save\.end|save\.state\.updated|save\.error|repository\.begin|repository\.commit)(?: [A-Za-z0-9_.=<> -]+)?")
+simctl_calls = 0
+
 def command(*args):
+    global simctl_calls
+    simctl_calls += 1
     return subprocess.run(["xcrun", "simctl", *args], capture_output=True,
                           text=True, timeout=15)
 def devices():
@@ -48,6 +53,44 @@ def ready(lines):
         if not any(marker in line for line in control):
             raise ValueError(f"Positive control trace missing {marker}")
 
+def selected_root(device):
+    """Only the fresh diagnostic simulator, never other devices or clones."""
+    hosted = (os.getenv("GITHUB_ACTIONS") == "true"
+              and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+              and os.getenv("GITHUB_REPOSITORY") == "KenWidemon/daily-whiskers"
+              and os.getenv("GITHUB_REF") == "refs/heads/codex/rc149-observer-20261229-ref"
+              and device["name"] == "iPhone 17 Pro")
+    owned = re.fullmatch(r"DW149-Observer-[0-9]+", device["name"])
+    if not hosted and not owned:
+        raise ValueError("Expected an isolated simulator")
+    data = Path(device["dataPath"])
+    expected = Path.home() / "Library/Developer/CoreSimulator/Devices" / device["udid"] / "data"
+    if data != expected or data.is_symlink() or not data.is_dir():
+        raise ValueError("Unexpected simulator data path")
+    return data / "Containers/Data/Application"
+
+def trace_folders(root):
+    """Look for the opt-in trace only. No database reads or in-test simctl IPC."""
+    if not root.is_dir():
+        return
+    if root.resolve() != root:
+        raise ValueError("Unexpected simulator container link")
+    for app in root.iterdir():
+        if not re.fullmatch(UUID, app.name) or app.is_symlink():
+            continue
+        documents = app / "Documents"
+        folder = documents / "SwitchTrace"
+        if documents.is_symlink() or folder.is_symlink() or not folder.is_dir():
+            continue
+        if folder.resolve() != folder:
+            raise ValueError("Unexpected trace path")
+        metadata = app / ".com.apple.mobile_container_manager.metadata.plist"
+        if metadata.is_symlink() or not metadata.is_file() or metadata.stat().st_size > 1024 * 1024:
+            raise ValueError("Missing simulator container identity")
+        if plistlib.loads(metadata.read_bytes()).get("MCMMetadataIdentifier") != BUNDLE:
+            raise ValueError("Unexpected trace owner")
+        yield folder
+
 def run(argv):
     BUILD.mkdir(exist_ok=True)
     STATUS.write_text("INCONCLUSIVE: live collection has not completed.\n")
@@ -64,12 +107,15 @@ def run(argv):
         if len(original) != 1:
             raise ValueError("Selected simulator was not found")
         runtime, selected = original[0]
-        known = {d["udid"] for _, d in before}
-        clone = re.compile(r"Clone [0-9]+ of " + re.escape(selected["name"]))
+        root = selected_root(selected)
+        if list(trace_folders(root)):
+            raise ValueError("A clean simulator with no previous traces is required")
+        preflight_calls = simctl_calls
         report(f"selected {sim} {runtime} {selected['name']}")
         start = time.time()
         records = {}
-        seen = set()
+        scans = 0
+        cpu = time.process_time()
         error = None
         next_sample = 0.0
         process = subprocess.Popen(argv)
@@ -86,25 +132,8 @@ def run(argv):
                                     report(line)
                         except (OSError, subprocess.SubprocessError) as exc:
                             report(f"resource sample unavailable: {type(exc).__name__}")
-                    for device_runtime, d in devices():
-                        uid = d["udid"]
-                        if (device_runtime != runtime or d["state"] != "Booted"
-                            or not (uid == sim or (uid not in known and clone.fullmatch(d["name"])))):
-                            continue
-                        if uid not in seen:
-                            report(f"observed candidate {uid} {d['name']}")
-                            seen.add(uid)
-                        result = command("get_app_container", uid, BUNDLE, "data")
-                        if result.returncode:
-                            report(f"container lookup {uid} exit={result.returncode}: {result.stderr.strip()[:500]}")
-                            continue
-                        output = result.stdout.strip()
-                        if not output or not Path(output).is_absolute():
-                            report(f"invalid container response {uid}")
-                            continue
-                        folder = Path(output) / "Documents" / "SwitchTrace"
-                        if folder.is_symlink():
-                            raise ValueError("Unexpected trace directory symlink")
+                    scans += 1
+                    for folder in trace_folders(root):
                         for path in sorted(folder.glob("*.txt")):
                             if path.name in records:
                                 continue
@@ -113,7 +142,7 @@ def run(argv):
                                 if len(records) >= 4096:
                                     raise ValueError("Trace record limit exceeded")
                                 records[path.name] = line
-                                report(f"captured {uid} {path.name}")
+                                report(f"captured {sim} {path.name}")
                         ordered = sorted(records.values(), key=lambda line: float(line.split(" ", 1)[0]))
                         OUT.write_text("\n".join(ordered) + ("\n" if ordered else ""), encoding="utf-8")
                 except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -125,6 +154,9 @@ def run(argv):
                 time.sleep(1)
         finally:
             code = process.wait()
+        report(f"preflight simctl={preflight_calls} in-test simctl={simctl_calls - preflight_calls} scans={scans} collector-cpu={time.process_time() - cpu:.6f}")
+        if preflight_calls != 1 or simctl_calls != preflight_calls or scans == 0:
+            raise ValueError("Unexpected observer activity")
         if error:
             raise error
         ready(records.values())

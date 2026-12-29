@@ -2,19 +2,19 @@ name: "#149 isolated switch trace"
 
 on:
   push:
-    branches: [codex/rc149-snapshot-20261227]
+    branches: [codex/rc149-observer-20261229-ref]
 
 permissions:
   contents: read
 
 concurrency:
-  group: dw-149-snapshot-20261227
+  group: dw-149-observer-20261229-ref
   cancel-in-progress: false
 
 jobs:
   trace:
-    if: github.ref == 'refs/heads/codex/rc149-snapshot-20261227' && github.run_attempt == 1
-    name: Four focused switch snapshot methods (diagnostic only)
+    if: github.ref == 'refs/heads/codex/rc149-observer-20261229-ref' && github.run_attempt == 1
+    name: Four switch methods without in-test simctl polling (diagnostic only)
     runs-on: macos-26
     timeout-minutes: 45
     env:
@@ -29,9 +29,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/codex/rc149-snapshot-20261227
+          test "$GITHUB_REF" = refs/heads/codex/rc149-observer-20261229-ref
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = bdd614c64e15d540b10bc06c54efa30bf2c13683
+          test "$(git rev-parse HEAD^)" = 9761d959b752662d51c11d96078418043724d12e
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/switch-trace-diagnostic.yml ci/collect-switch-trace.py)"
           mkdir -p build
           git rev-parse HEAD HEAD^ HEAD^{tree} > build/source-identity.txt
           sysctl hw.ncpu hw.memsize hw.pagesize > build/runner-resources.log
@@ -97,6 +98,13 @@ jobs:
                   seen = [line.split(marker)[1].split()[0] for line in lines if "event=" + marker in line]
                   if seen != values:
                       raise SystemExit(f"Unexpected {method} {marker} {seen}")
+          capture = Path("build/switch-trace-capture.log").read_text()
+          if not re.search(r"preflight simctl=1 in-test simctl=0 scans=[1-9]\d* ", capture):
+              raise SystemExit("Missing observer activity evidence")
+          if len(trace.splitlines()) != 45 or len(set(trace.splitlines())) != 45:
+              raise SystemExit("Missing or duplicate live events")
+          if len(re.findall(r'Press "[01]" Switch for', log)) != 9:
+              raise SystemExit("Unexpected press count")
           print("Four tests, four unchanged-state controls, both decision controls, and all five Mischief save sequences verified.")
           PY
       - name: Retain diagnostic evidence
