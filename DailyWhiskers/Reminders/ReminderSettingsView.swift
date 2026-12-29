@@ -55,9 +55,9 @@ struct ReminderSettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Reminder Coverage") {
-                    Text("Reminders are scheduled for up to 14 days. Open Daily Whiskers to keep them going. They can stop if you don't open the app for two weeks.")
+                    Text("Opening Daily Whiskers checks which reminders can be scheduled for the next 14 days. If the app stays closed, scheduled reminders can run out.")
                     Text("When you travel, queued reminders keep the previous time zone until you reopen the app. Crossing the date line without reopening can put two reminders on the same local date.")
-                    Text("Missed reminders aren't caught up. Changes may skip a reminder when its previous delivery is uncertain, to avoid duplicates.")
+                    Text("Missed reminders aren't caught up. Some dates may be skipped to avoid repeating a reminder when earlier delivery is uncertain.")
                     if model.status.enabled && model.status.authorization.canSchedule {
                         Text(coverageText).accessibilityIdentifier("reminder-coverage-status")
                     }
@@ -101,7 +101,9 @@ struct ReminderSettingsView: View {
     }
     private var coverageText: String {
         guard let end = model.status.coverageEnd else { return "No upcoming reminders are confirmed. Missing reminders may be skipped to avoid duplicates. Open the app again to check coverage." }
-        return "\(model.status.queued) upcoming reminders, through \(end.formatted(date: .abbreviated, time: .shortened))."
+        let latest = end.formatted(date: .abbreviated, time: .shortened)
+        if model.status.queued == 1 { return "One upcoming reminder is confirmed for \(latest)." }
+        return "\(model.status.queued) upcoming reminders are confirmed. The latest is scheduled for \(latest)."
     }
     static func displayTime(_ time: ReminderTime) -> String {
         let format = DateFormatter(); format.dateStyle = .none; format.timeStyle = .short

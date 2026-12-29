@@ -82,8 +82,8 @@ final class SavedCardsTests: XCTestCase {
         XCTAssertEqual(toggle.label, "Remove from Saved Cards")
         XCTAssertGreaterThanOrEqual(toggle.frame.height, 44)
         capture("05 Saved Card Options")
-        dismissOptions()
-        XCTAssertTrue(waitForOptionsValue("Saved"))
+        let savedAtDismissal = dismissOptionsAndReadSavedState()
+        XCTAssertTrue(savedAtDismissal || waitForOptionsValue("Saved"))
         options.tap(); toggle.tap()
         XCTAssertTrue(waitForOptionsValue("Not saved"))
         XCTAssertTrue(app.navigationBars["Card"].waitForExistence(timeout: 5))
@@ -387,8 +387,35 @@ final class SavedCardsTests: XCTestCase {
         }
     }
 
-    private func dismissOptions() {
+    private func tapOutsideOptions() {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.7)).tap()
+    }
+
+    // After sharing, a second accessibility query can stall even when the
+    // dismissal snapshot already shows Saved. Keep the value wait for a late update.
+    private func dismissOptionsAndReadSavedState() -> Bool {
+        tapOutsideOptions()
+        var saved = false
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard let root = try? self.app.snapshot() else { return false }
+            var pending = [root]
+            var options: [XCUIElementSnapshot] = []
+            while let element = pending.popLast() {
+                pending.append(contentsOf: element.children)
+                guard element.elementType == .button else { continue }
+                if element.identifier == "saved-card-toggle" { return false }
+                if element.identifier == "saved-card-options" { options.append(element) }
+            }
+            saved = options.count == 1 && options[0].value as? String == "Saved"
+            return true
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed,
+                       "Saved Card Options menu did not close")
+        return saved
+    }
+
+    private func dismissOptions() {
+        tapOutsideOptions()
         let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.buttons["saved-card-toggle"])
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
     }

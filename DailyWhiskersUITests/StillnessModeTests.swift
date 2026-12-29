@@ -253,6 +253,17 @@ final class StillnessModeTests: XCTestCase {
         for toolbar in app.toolbars.allElementsBoundByIndex where toolbar.isHittable {
             let frame = toolbar.frame
             guard frame.intersects(viewport) else { continue }
+            // iOS can expose a full-viewport Toolbar wrapper with only full-
+            // viewport Other descendants, not a visible edge bar. Exclude
+            // actual toolbar controls without collapsing the sampling region.
+            if frame.contains(viewport) {
+                let descendants = toolbar.descendants(matching: .any).allElementsBoundByIndex
+                if !descendants.isEmpty && descendants.allSatisfy({
+                    $0.elementType == .other && $0.frame.contains(viewport)
+                }) {
+                    continue
+                }
+            }
             if frame.midY > viewport.midY { bottom = min(bottom, frame.minY) }
             else { top = max(top, frame.maxY) }
         }

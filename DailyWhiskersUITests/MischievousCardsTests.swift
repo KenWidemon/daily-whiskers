@@ -38,14 +38,41 @@ final class MischievousCardsTests: XCTestCase {
         let toggle = app.switches[id]
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: toggle)], timeout: 10), .completed)
-        if (toggle.value as? String == "1") != on {
-            let control = toggle.switches.firstMatch
-            XCTAssertTrue(control.waitForExistence(timeout: 5))
-            XCTAssertTrue(control.isHittable)
-            control.press(forDuration: 0.15)
+        // Each fixture requests an actual transition, never a no-op.
+        guard toggle.value as? String == (on ? "0" : "1") else {
+            XCTFail("Expected the opposite starting value for \(id)")
+            return
         }
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", on ? "1" : "0"), object: toggle)], timeout: 10), .completed)
+        let control = toggle.switches.firstMatch
+        XCTAssertTrue(control.waitForExistence(timeout: 5))
+        XCTAssertTrue(control.isHittable)
+        control.press(forDuration: 0.15)
+        XCTAssertTrue(waitForSwitch(id, expected: on ? "1" : "0"),
+                      "\(id) row and native control did not agree on the target within 10 seconds")
     }
+
+    // Read both values in one fresh AX snapshot. An AX call can itself outlast
+    // the wait, so check the monotonic deadline after extracting both values.
+    private func waitForSwitch(_ id: String, expected: String) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        func matches() -> Bool {
+            guard ProcessInfo.processInfo.systemUptime < deadline,
+                  let row = try? self.app.switches[id].snapshot(),
+                  row.identifier == id, row.elementType == .switch else { return false }
+            let native = row.children.filter { $0.elementType == .switch }.map { $0.value as? String }
+            return Self.switchMatches(row: row.value as? String, native: native, expected: expected, before: deadline)
+        }
+        if matches() { return true }
+        let update = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in matches() }, object: nil)
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { return false }
+        return XCTWaiter.wait(for: [update], timeout: remaining) == .completed
+    }
+
+    private static func switchMatches(row: String?, native: [String?], expected: String, before deadline: TimeInterval) -> Bool {
+        row == expected && native == [expected] && ProcessInfo.processInfo.systemUptime < deadline
+    }
+
     private func openBonus() {
         app.buttons["card-menu"].tap(); app.buttons["Open Bonus Card"].tap()
         XCTAssertTrue(element("bonus-card-quote").waitForExistence(timeout: 15))

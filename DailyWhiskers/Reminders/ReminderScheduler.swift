@@ -163,7 +163,8 @@ actor ReminderScheduler {
         let observedAt = now()
         let clockReversed = state.lastNow.map { observedAt < $0 } ?? false
         state.lastNow = max(state.lastNow ?? observedAt, observedAt)
-        let desired = ReminderCalendar.queue(now: observedAt, zone: zone(), time: state.time)
+        let schedulingZone = zone()
+        let desired = ReminderCalendar.queue(now: observedAt, zone: schedulingZone, time: state.time)
         let canAdd = state.enabled && authorization.canSchedule && !clockReversed
         let requests = await client.pendingRequests()
         var pending = requests.map { Set($0.map(\.id)) }
@@ -262,16 +263,25 @@ actor ReminderScheduler {
             state.permissionSuspended = nil
             try persist(state)
         }
-        let cleanupAuthorization = try await verifyCleanup(&state)
+        let cleanup = try await verifyCleanup(&state)
+        var refillTargets = desired
         if state.needsCleanupVerification {
-            return status(state, authorization: cleanupAuthorization ?? authorization)
+            guard let retainedInventory = cleanup.refillInventory, pending != nil else {
+                return status(state, authorization: cleanup.authorization ?? authorization)
+            }
+            // A retained alert still prevents verifying cleanup. Only extend the
+            // horizon past every recorded request, without filling any earlier gap.
+            let today = ReminderCalendar.day(now(), zone: schedulingZone)
+            let lastRecordedDay = (state.entries + (state.retired ?? [])).map(\.target.day).max() ?? today
+            refillTargets = desired.filter { $0.day > max(today, lastRecordedDay) }
+            pending = retainedInventory
         }
         if clockReversed { return status(state, authorization: authorization, message: "Reminders are paused after a clock change to avoid duplicates. Reopen after the clock catches up.") }
         guard canAdd else { return status(state, authorization: authorization) }
         guard var inventory = pending else {
             return status(state, authorization: authorization, message: "Couldn't verify the notification queue. Reopen the app to retry.")
         }
-        for target in desired {
+        for target in refillTargets {
             let at = now()
             guard at >= observedAt else { return status(state, authorization: authorization, message: "The clock changed during scheduling. Reopen the app to reconcile reminders.") }
             guard target.date > at, !state.blocks(target, now: at),
@@ -343,16 +353,17 @@ actor ReminderScheduler {
             }
             inventory = fresh
         }
-        let finalAuthorization = try await verifyCleanup(&state)
-        return status(state, authorization: finalAuthorization ?? authorization)
+        let finalCleanup = try await verifyCleanup(&state)
+        return status(state, authorization: finalCleanup.authorization ?? authorization)
     }
 
     /// Bounded observations only. Authorization can change between samples;
     /// neither this check nor OFF can guarantee silence before the next reopen.
-    private func verifyCleanup(_ state: inout ReminderJournal) async throws -> ReminderAuthorization? {
-        guard state.needsCleanupVerification else { return nil }
+    private func verifyCleanup(_ state: inout ReminderJournal) async throws
+        -> (authorization: ReminderAuthorization?, refillInventory: Set<String>?) {
+        guard state.needsCleanupVerification else { return (nil, nil) }
         let before = await client.authorization()
-        guard before.canSchedule else { return before }
+        guard before.canSchedule else { return (before, nil) }
         let first = await client.pendingRequests()
         let firstDelivered = await client.delivered()
         let between = await client.authorization()
@@ -365,24 +376,37 @@ actor ReminderScheduler {
             await client.removePending(conflicts)
             throw ReminderStorageError.quarantined
         }
-        guard between.canSchedule, after.canSchedule, let first, let second else { return after }
+        guard between.canSchedule, after.canSchedule, let first, let second else { return (after, nil) }
         // Exact-match active ON originals may remain. Missing originals are not
         // restored or re-added here. OFF requires both owned inventories empty.
         let allowed = state.enabled ? Set(state.entries.filter { $0.phase == .pending }.map(\.id)) : []
-        guard [first, second].allSatisfy({ requests in
-            Set(requests.map(\.id).filter(ReminderRequest.owns)).isSubset(of: allowed)
-        }), [firstDelivered, secondDelivered].allSatisfy({ delivered in
-            let allowedDelivered = state.clearDelivered ? Set<String>() : allowed
-            return Set(delivered.filter(ReminderRequest.owns)).isSubset(of: allowedDelivered)
-        })
-        else { return after }
+        let firstIDs = Set(first.map(\.id)), secondIDs = Set(second.map(\.id))
+        let ownedPending = [firstIDs, secondIDs].map { $0.filter(ReminderRequest.owns) }
+        guard ownedPending.allSatisfy({ $0.isSubset(of: allowed) }) else { return (after, nil) }
+        let delivered = firstDelivered.union(secondDelivered).filter(ReminderRequest.owns)
+        let allowedDelivered = state.clearDelivered ? Set<String>() : allowed
+        if !delivered.isSubset(of: allowedDelivered) {
+            // Never bypass an explicit delivered-clear intent, an unknown ID,
+            // or a changing/missing original. A delivered-only retired ID with
+            // a reserved, elapsed target cannot consume a new horizon date.
+            guard state.enabled, !state.clearDelivered,
+                  ownedPending.allSatisfy({ $0 == allowed }),
+                  delivered.isDisjoint(with: allowed) else { return (after, nil) }
+            let checkedAt = now()
+            let retained = (state.retired ?? []).filter { entry in
+                delivered.contains(entry.id) && entry.target.date <= checkedAt &&
+                    state.exposures.contains { $0.day == entry.target.day && $0.from == entry.target.date }
+            }
+            guard Set(retained.map(\.id)) == delivered else { return (after, nil) }
+            return (after, firstIDs.union(secondIDs))
+        }
         // Keep the last verified in-memory journal pending if this write throws.
         var verified = state
         verified.cleanupPending = false
         verified.clearDelivered = false
         try persist(verified)
         state = verified
-        return after
+        return (after, nil)
     }
 
     private func markBlockedByReturn(_ returned: Set<String>, state: inout ReminderJournal,

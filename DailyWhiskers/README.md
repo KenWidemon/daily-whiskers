@@ -517,7 +517,8 @@ assumed. Repeated times select the first occurrence. A missing wall time resolve
 to the next valid instant on that same date, including half-hour/midnight gaps.
 Queued requests retain their old zone until reopening. During unopened date-line
 travel, two scheduling dates can fall on one experienced local date. Settings
-discloses both finite coverage and this travel exception.
+discloses both finite coverage and this travel exception. It reports the count
+and latest scheduled time of confirmed requests. Intermediate dates can be skipped.
 
 A serialized scheduler writes a versioned, checksummed Application Support journal
 before notification side effects. Possibly-presented date/interval history survives
@@ -595,8 +596,12 @@ delivered snapshots, bracketed by schedulable authorization before, between and
 after. OFF requires no owned pending or delivered IDs. ON permits only
 exact-matching active originals; cancelled/retired IDs still prevent verification.
 An ON migration does not invent permission to clear old delivered notifications;
-those can leave verification pending and defer new scheduling. Explicit OFF
-retains delivered-cleanup intent until both snapshots confirm absence. Unknown
+those can leave verification pending. If both authorized pending snapshots match
+all active originals and the only owned delivered IDs are retired, elapsed requests
+with a saved exposure for the same target, ON can extend the queue past today
+and the last recorded request date. Earlier gaps stay unfilled. The alert and
+cleanup warning remain. Explicit OFF retains delivered-cleanup intent and blocks
+this refill even if re-enabled before both snapshots confirm absence. Unknown
 pending inventory or observed authorization loss cannot clear either flag.
 The delivered callback has no error/unavailable result in the current protocol;
 its returned inventory is an observation, not a guarantee of complete OS state.
