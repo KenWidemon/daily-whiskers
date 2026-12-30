@@ -175,19 +175,28 @@ final class StillnessModeTests: XCTestCase {
     private func setStillness(_ enabled: Bool) {
         let toggle = app.switches["stillness-toggle"]
         let expected = enabled ? "1" : "0"
-        if toggle.value as? String != expected {
-            // SwiftUI exposes the whole Form row as a Switch. Its center is not
-            // the native control's hit target; use the nested switch from AX.
-            let control = toggle.switches.firstMatch
-            XCTAssertTrue(control.waitForExistence(timeout: 5))
-            XCTAssertTrue(control.isHittable)
-            control.press(forDuration: 0.15)
-            let changed = XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "value == %@", expected), object: toggle)
-            XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed)
-            XCTAssertEqual(control.value as? String, expected)
+        guard toggle.value as? String == (enabled ? "0" : "1") else {
+            XCTFail("Expected the opposite Stillness value before the press")
+            return
         }
+        // The Form row is also a switch. Press only its native child.
+        let control = toggle.switches.firstMatch
+        XCTAssertTrue(control.waitForExistence(timeout: 5))
+        XCTAssertTrue(control.isHittable)
+        control.press(forDuration: 0.15)
+        let deadline = ContinuousClock.now + .seconds(5)
+        XCTAssertTrue(stillnessMatches(toggle, expected: expected, before: deadline),
+                      "Stillness row and native switch must agree within 5 seconds")
         XCTAssertEqual(toggle.value as? String, expected)
+        XCTAssertLessThan(ContinuousClock.now, deadline)
+    }
+
+    // Read both values immediately. A synchronous AX call can itself overrun.
+    private func stillnessMatches(_ toggle: XCUIElement, expected: String, before deadline: ContinuousClock.Instant) -> Bool {
+        guard let row = try? toggle.snapshot(),
+              row.elementType == .switch, row.identifier == "stillness-toggle" else { return false }
+        let native = row.children.filter { $0.elementType == .switch }.map { $0.value as? String }
+        return row.value as? String == expected && native == [expected] && ContinuousClock.now < deadline
     }
 
     private func assertStaticBackground(_ name: String) {

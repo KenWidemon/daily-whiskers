@@ -82,7 +82,11 @@ final class SavedCardsTests: XCTestCase {
         XCTAssertEqual(toggle.label, "Remove from Saved Cards")
         XCTAssertGreaterThanOrEqual(toggle.frame.height, 44)
         capture("05 Saved Card Options")
-        let savedAtDismissal = dismissOptionsAndReadSavedState()
+        tapOutsideOptions()
+        guard let savedAtDismissal = savedStateAfterDismissal(before: ContinuousClock.now + .seconds(5)) else {
+            XCTFail("Expected only Saved Card Options within 5 seconds of dismissal")
+            return
+        }
         XCTAssertTrue(savedAtDismissal || waitForOptionsValue("Saved"))
         options.tap(); toggle.tap()
         XCTAssertTrue(waitForOptionsValue("Not saved"))
@@ -391,27 +395,16 @@ final class SavedCardsTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.7)).tap()
     }
 
-    // After sharing, a second accessibility query can stall even when the
-    // dismissal snapshot already shows Saved. Keep the value wait for a late update.
-    private func dismissOptionsAndReadSavedState() -> Bool {
-        tapOutsideOptions()
-        var saved = false
-        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            guard let root = try? self.app.snapshot() else { return false }
-            var pending = [root]
-            var options: [XCUIElementSnapshot] = []
-            while let element = pending.popLast() {
-                pending.append(contentsOf: element.children)
-                guard element.elementType == .button else { continue }
-                if element.identifier == "saved-card-toggle" { return false }
-                if element.identifier == "saved-card-options" { options.append(element) }
-            }
-            saved = options.count == 1 && options[0].value as? String == "Saved"
-            return true
-        }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed,
-                       "Saved Card Options menu did not close")
-        return saved
+    // Resolve against the whole app. Options can still say Saved under an open
+    // menu, so require a unique match across the button and both menu actions.
+    // Only timely dismissal can reach the separate wait for a late value.
+    private func savedStateAfterDismissal(before deadline: ContinuousClock.Instant) -> Bool? {
+        let ids = ["saved-card-options", "saved-card-share", "saved-card-toggle"]
+        let buttons = app.buttons.matching(NSPredicate(format: "identifier IN %@", ids))
+        guard let options = try? buttons.element.snapshot(),
+              options.elementType == .button, options.identifier == "saved-card-options" else { return nil }
+        let saved = options.value as? String == "Saved"
+        return ContinuousClock.now < deadline ? saved : nil
     }
 
     private func dismissOptions() {
