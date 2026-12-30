@@ -1,0 +1,214 @@
+diff --git a/DailyWhiskersUITests/SavedCardsTests.swift b/DailyWhiskersUITests/SavedCardsTests.swift
+index 264b201..8dca6a2 100644
+--- a/DailyWhiskersUITests/SavedCardsTests.swift
++++ b/DailyWhiskersUITests/SavedCardsTests.swift
+@@ -33,6 +33,163 @@ final class SavedCardsTests: XCTestCase {
+         XCTAssertTrue(confirm.waitForExistence(timeout: 5)); confirm.tap()
+         XCTAssertTrue(app.buttons["daily-card-options"].waitForExistence(timeout: 5))
+     }
++    @MainActor
++    func testControlOpenAndExpiredMenu() async throws {
++        let save = app.buttons["daily-card-options"]
++        XCTAssertTrue(save.waitForExistence(timeout: 10))
++        let originalQuote = app.descendants(matching: .any)["daily-card-quote"].firstMatch.label
++        let originalVibe = app.descendants(matching: .any)["daily-card-vibe"].firstMatch.label
++        app.toggleDailyCardSave()
++        XCTAssertTrue(waitForValue(save, "Saved"))
++        capture("01 Today saved")
++        app.terminate(); app.launch()
++        // Today may have advanced at midnight. Persistence belongs to the
++        // originally saved card, not whichever card a new launch selects.
++        XCTAssertTrue(app.buttons["open-saved-cards"].waitForExistence(timeout: 10))
++        app.buttons["open-saved-cards"].tap()
++        let row = app.buttons.matching(identifier: "saved-card-row")
++            .matching(NSPredicate(format: "label == %@", originalQuote)).firstMatch
++        XCTAssertTrue(row.waitForExistence(timeout: 10))
++        XCTAssertEqual(app.buttons.matching(identifier: "saved-card-row").count, 1)
++        capture("02 Saved Cards on this device")
++        row.tap()
++        XCTAssertTrue(app.buttons["saved-card-options"].waitForExistence(timeout: 10))
++        XCTAssertTrue(waitForOptionsValue("Saved"))
++        swipeSavedContent()
++        XCTAssertTrue(app.otherElements["saved-card-quote"].exists || app.staticTexts["saved-card-quote"].exists)
++        XCTAssertEqual(app.descendants(matching: .any)["saved-card-quote"].firstMatch.label, originalQuote)
++        XCTAssertEqual(app.descendants(matching: .any)["saved-card-vibe"].firstMatch.label, originalVibe)
++        capture("03 Reopened original full card")
++        app.buttons["saved-card-options"].tap()
++        let share = app.buttons["saved-card-share"]
++        XCTAssertTrue(share.waitForExistence(timeout: 5))
++        XCTAssertEqual(share.label, "Share Saved Card")
++        recordShareAccessibilityBounds(share)
++        capture("03 Saved card actions menu")
++        share.tap()
++        let sheet = app.otherElements["ActivityListView"]
++        XCTAssertTrue(sheet.waitForExistence(timeout: 10))
++        capture("04 Saved card system share")
++        let outside = app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: UIDevice.current.userInterfaceIdiom == .pad ? 0.5 : 0.25))
++        XCTAssertFalse(sheet.frame.contains(outside.screenPoint))
++        outside.tap()
++        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
++        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 10), .completed)
++        let options = app.buttons["saved-card-options"]
++        XCTAssertTrue(options.waitForExistence(timeout: 5))
++        options.tap()
++        let toggle = app.buttons["saved-card-toggle"]
++        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
++        XCTAssertEqual(toggle.label, "Remove from Saved Cards")
++        XCTAssertGreaterThanOrEqual(toggle.frame.height, 44)
++
++        let clock = ContinuousClock()
++        let start = clock.now
++        let deadline = start + .seconds(5)
++        let result = savedStateAfterDismissal(before: deadline)
++        let first = clock.now
++        print("DW149RC saved open observed=\(String(describing:result)) duration=\(start.duration(to:first))")
++        XCTAssertNil(result, "The open menu must never reach the value fallback")
++        XCTAssertLessThan(first,deadline)
++        // The only hold is the real negative control. It never extends an observation.
++        try await clock.sleep(until: deadline)
++        let after = clock.now
++        XCTAssertGreaterThanOrEqual(after, deadline)
++        XCTAssertTrue(toggle.exists)
++        XCTAssertTrue(share.exists)
++        XCTAssertEqual(toggle.label,"Remove from Saved Cards")
++        print("DW149RC saved open unchanged=\(start.duration(to:after))")
++        capture("Untouched menu open")
++        tapOutsideOptions()
++        let closed = clock.now
++        let limit = closed + .seconds(5)
++        let timely = savedStateAfterDismissal(before: limit)
++        let returned = clock.now
++        XCTAssertEqual(timely,true)
++        XCTAssertLessThan(returned, limit)
++        XCTAssertFalse(toggle.exists)
++        XCTAssertFalse(share.exists)
++        XCTAssertEqual(options.value as? String, "Saved")
++        print("DW149RC saved closed observed=\(String(describing:timely)) duration=\(closed.duration(to:returned))")
++        try await clock.sleep(until:limit)
++        let late = savedStateAfterDismissal(before: limit)
++        let finish = clock.now
++        XCTAssertNil(late, "Late correct state cannot start a fallback")
++        XCTAssertGreaterThanOrEqual(finish,limit)
++        XCTAssertEqual(options.value as? String, "Saved")
++        print("DW149RC saved expired observed=\(String(describing:late)) elapsed=\(closed.duration(to:finish))")
++        capture("Closed and still saved after deadline")
++    }
++
++    @MainActor
++    func testControlActualRemoval() async throws {
++        let save = app.buttons["daily-card-options"]
++        XCTAssertTrue(save.waitForExistence(timeout: 10))
++        let originalQuote = app.descendants(matching: .any)["daily-card-quote"].firstMatch.label
++        let originalVibe = app.descendants(matching: .any)["daily-card-vibe"].firstMatch.label
++        app.toggleDailyCardSave()
++        XCTAssertTrue(waitForValue(save, "Saved"))
++        capture("01 Today saved")
++        app.terminate(); app.launch()
++        // Today may have advanced at midnight. Persistence belongs to the
++        // originally saved card, not whichever card a new launch selects.
++        XCTAssertTrue(app.buttons["open-saved-cards"].waitForExistence(timeout: 10))
++        app.buttons["open-saved-cards"].tap()
++        let row = app.buttons.matching(identifier: "saved-card-row")
++            .matching(NSPredicate(format: "label == %@", originalQuote)).firstMatch
++        XCTAssertTrue(row.waitForExistence(timeout: 10))
++        XCTAssertEqual(app.buttons.matching(identifier: "saved-card-row").count, 1)
++        capture("02 Saved Cards on this device")
++        row.tap()
++        XCTAssertTrue(app.buttons["saved-card-options"].waitForExistence(timeout: 10))
++        XCTAssertTrue(waitForOptionsValue("Saved"))
++        swipeSavedContent()
++        XCTAssertTrue(app.otherElements["saved-card-quote"].exists || app.staticTexts["saved-card-quote"].exists)
++        XCTAssertEqual(app.descendants(matching: .any)["saved-card-quote"].firstMatch.label, originalQuote)
++        XCTAssertEqual(app.descendants(matching: .any)["saved-card-vibe"].firstMatch.label, originalVibe)
++        capture("03 Reopened original full card")
++        app.buttons["saved-card-options"].tap()
++        let share = app.buttons["saved-card-share"]
++        XCTAssertTrue(share.waitForExistence(timeout: 5))
++        XCTAssertEqual(share.label, "Share Saved Card")
++        recordShareAccessibilityBounds(share)
++        capture("03 Saved card actions menu")
++        share.tap()
++        let sheet = app.otherElements["ActivityListView"]
++        XCTAssertTrue(sheet.waitForExistence(timeout: 10))
++        capture("04 Saved card system share")
++        let outside = app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: UIDevice.current.userInterfaceIdiom == .pad ? 0.5 : 0.25))
++        XCTAssertFalse(sheet.frame.contains(outside.screenPoint))
++        outside.tap()
++        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
++        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 10), .completed)
++        let options = app.buttons["saved-card-options"]
++        XCTAssertTrue(options.waitForExistence(timeout: 5))
++        options.tap()
++        let toggle = app.buttons["saved-card-toggle"]
++        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
++        XCTAssertEqual(toggle.label, "Remove from Saved Cards")
++        XCTAssertGreaterThanOrEqual(toggle.frame.height, 44)
++
++        toggle.tap()
++        let clock = ContinuousClock()
++        let start = clock.now
++        let result = savedStateAfterDismissal(before:start + .seconds(5))
++        let seen = clock.now
++        XCTAssertEqual(result,false, "Real removal was incorrectly accepted as Saved")
++        XCTAssertLessThan(seen,start + .seconds(5))
++        XCTAssertEqual(options.value as? String,"Not saved")
++        XCTAssertFalse(toggle.exists)
++        // Exercise the original 10 s value wait after a timely, closed snapshot.
++        let fallback = clock.now
++        XCTAssertFalse(waitForOptionsValue("Saved"))
++        let end = clock.now
++        XCTAssertEqual(options.value as? String,"Not saved")
++        XCTAssertGreaterThanOrEqual(end,fallback + .seconds(10))
++        print("DW149RC saved removed observed=\(String(describing:result)) duration=\(start.duration(to:seen)) fallbackResult=false duration=\(fallback.duration(to:end))")
++        capture("Removed card never becomes Saved")
++    }
++
+     func testSaveRelaunchReopenShareRemoveAndConfirmedClear() {
+         let save = app.buttons["daily-card-options"]
+         XCTAssertTrue(save.waitForExistence(timeout: 10))
+diff --git a/DailyWhiskersUITests/StillnessModeTests.swift b/DailyWhiskersUITests/StillnessModeTests.swift
+index 1c452b4..f1b9d2e 100644
+--- a/DailyWhiskersUITests/StillnessModeTests.swift
++++ b/DailyWhiskersUITests/StillnessModeTests.swift
+@@ -120,6 +120,41 @@ final class StillnessModeTests: XCTestCase {
+         assertAnimatedBackground("App-off motion resumes after relaunch")
+     }
+
++    @MainActor
++    func testControlUntouchedAndLateSwitch() async throws {
++        openSettings()
++        let toggle = app.switches["stillness-toggle"]
++        let child = toggle.switches.firstMatch
++        let clock = ContinuousClock()
++        for value in ["0","1"] {
++            if value == "1" { setStillness(true) }
++            let wrong = value == "0" ? "1" : "0"
++            XCTAssertEqual(toggle.value as? String,value)
++            XCTAssertEqual(child.value as? String,value)
++            let start = clock.now
++            let deadline = start + .seconds(5)
++            let opposite = stillnessMatches(toggle,expected:wrong,before:deadline)
++            let first = clock.now
++            XCTAssertFalse(opposite)
++            XCTAssertLessThan(first,deadline)
++            let correct = stillnessMatches(toggle,expected:value,before:deadline)
++            XCTAssertTrue(correct)
++            let confirmed = clock.now
++            XCTAssertLessThan(confirmed,deadline)
++            // Fixed hold measures unchanged state only. No press or polling in the window.
++            try await clock.sleep(until:deadline)
++            let after = clock.now
++            XCTAssertGreaterThanOrEqual(after,deadline)
++            let late = stillnessMatches(toggle,expected:value,before:deadline)
++            let completed = clock.now
++            XCTAssertFalse(late)
++            XCTAssertEqual(toggle.value as? String,value)
++            XCTAssertEqual(child.value as? String,value)
++            print("DW149RC still state=\(value) opposite=\(opposite) timely=\(correct) wrongDuration=\(start.duration(to:first)) confirmed=\(start.duration(to:confirmed)) unchanged=\(start.duration(to:after)) late=\(late) elapsed=\(start.duration(to:completed))")
++            capture("Unchanged switch "+value)
++        }
++    }
++
+     func testAppPreferenceLiveChangesAndMotionResumption() {
+         openSettings()
+         XCTAssertEqual(app.switches["stillness-toggle"].value as? String, "0")
