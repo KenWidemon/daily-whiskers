@@ -1,0 +1,57 @@
+name: "#149 isolated RC observation comparison"
+
+on:
+  push:
+    branches: [codex/rc149-saved-20261230-ff3eea6]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dw-149-saved-20261230-ff3eea6
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.repository == 'KenWidemon/daily-whiskers' && github.ref == 'refs/heads/codex/rc149-saved-20261230-ff3eea6' && github.run_attempt == 1 && github.event.created == true
+    name: Four RC flows and three controls (diagnostic only)
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify diagnostic ref and reviewed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B ci/rc149.py guard
+          { sw_vers; sysctl hw.ncpu hw.memsize; echo "Image ${ImageOS:-unknown} ${ImageVersion:-unknown}"; } > build/rc149-runner.log
+          python3 ci/run-stage.py prepare bash ci/prepare-app.sh
+      - name: Restore locked packages without writing a cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: build/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode-26.6-17F113-iphonesimulator-26.5-${{ hashFiles('DailyWhiskers.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-v2
+      - name: Resolve pinned packages
+        run: python3 ci/run-stage.py resolve bash ci/test-app.sh resolve
+      - name: Run the four stripped methods and three additional controls once
+        shell: bash
+        run: python3 -B ci/rc149.py compare
+      - name: Preserve diagnostic evidence including incomplete results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dw-149-rc-saved-ff3eea6
+          path: |
+            build/phone.xcresult
+            build/controls.xcresult
+            build/*.log
+            build/*.json
+            build/*-ui.sh
+            build/toolchain.txt
+          retention-days: 7
+          if-no-files-found: error

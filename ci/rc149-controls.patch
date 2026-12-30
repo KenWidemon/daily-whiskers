@@ -1,0 +1,317 @@
+diff --git a/DailyWhiskersUITests/SavedCardsTests.swift b/DailyWhiskersUITests/SavedCardsTests.swift
+index 264b201..0083b91 100644
+--- a/DailyWhiskersUITests/SavedCardsTests.swift
++++ b/DailyWhiskersUITests/SavedCardsTests.swift
+@@ -33,6 +33,266 @@ final class SavedCardsTests: XCTestCase {
+         XCTAssertTrue(confirm.waitForExistence(timeout: 5)); confirm.tap()
+         XCTAssertTrue(app.buttons["daily-card-options"].waitForExistence(timeout: 5))
+     }
++    // Diagnostic-only. The two cases below exercise the unmodified proposal.
++    // Neither a nil snapshot nor a failed waiter alone proves a negative.
++    private struct UnprovedState: Error, CustomStringConvertible {
++        let description: String
++    }
++
++    private final class SavedTrace {
++        typealias Instant = ContinuousClock.Instant
++        let flow: String
++        let epoch = ContinuousClock.now
++        let wall = Date().timeIntervalSince1970
++        private var rows = [[String: Any]]()
++
++        init(_ flow: String) { self.flow = flow }
++
++        private func ns(_ instant: Instant) -> Int64 {
++            let c = epoch.duration(to: instant).components
++            return c.seconds * 1_000_000_000 + c.attoseconds / 1_000_000_000
++        }
++
++        func log(_ step: String, _ from: Instant, _ to: Instant, _ facts: [String: Any],
++                 deadline: Instant? = nil) throws {
++            var row = facts
++            row["flow"] = flow
++            row["step"] = step
++            row["sequence"] = rows.count
++            row["startNs"] = ns(from)
++            row["endNs"] = ns(to)
++            row["epochUTC"] = wall
++            row["loggedUTC"] = Date().timeIntervalSince1970
++            if let deadline { row["deadlineNs"] = ns(deadline) }
++            let data = try JSONSerialization.data(withJSONObject: row, options: .sortedKeys)
++            print("DWSC2 " + String(decoding: data, as: UTF8.self))
++            rows.append(row)
++        }
++
++        func attachment() throws -> XCTAttachment {
++            let data = try JSONSerialization.data(withJSONObject: rows, options: .sortedKeys)
++            let item = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
++            item.name = "Saved control " + flow
++            item.lifetime = .keepAlways
++            return item
++        }
++    }
++
++    @MainActor
++    private func requireSavedControl(_ condition: Bool, _ reason: String) throws {
++        guard testRun?.totalFailureCount == 0, !Task.isCancelled, condition else {
++            throw UnprovedState(description: reason)
++        }
++    }
++
++    // Fail before any further gesture. Require a positive accessibility observation
++    // of the expected page and its enabled, hittable trigger, even after a nil.
++    @MainActor
++    private func verifyClosedCard(_ trace: SavedTrace, _ step: String, saved: Bool,
++                                  before limit: ContinuousClock.Instant? = nil) throws {
++        let start = ContinuousClock.now
++        let deadline = limit ?? start + .seconds(5)
++        let options = app.buttons["saved-card-options"]
++        let snapshot = try options.snapshot()
++        let enabled = snapshot.isEnabled
++        let hittable = options.isHittable
++        let menuCount = app.buttons.matching(NSPredicate(
++            format: "identifier IN %@", ["saved-card-share", "saved-card-toggle"])).count
++        let sheet = app.otherElements["ActivityListView"].exists
++        let alertCount = app.alerts.count
++        let foreground = app.state == .runningForeground
++        let value = snapshot.value as? String
++        let end = ContinuousClock.now
++        try trace.log(step, start, end, [
++            "id": snapshot.identifier, "value": value ?? "<missing>", "label": snapshot.label,
++            "enabled": enabled, "hittable": hittable, "menuCount": menuCount, "sheet": sheet,
++            "alerts": alertCount, "foreground": foreground
++        ], deadline: deadline)
++        try requireSavedControl(end < deadline && snapshot.elementType == .button &&
++            snapshot.identifier == "saved-card-options" && !snapshot.frame.isEmpty &&
++            value == (saved ? "Saved" : "Not saved") &&
++            snapshot.label == (saved ? "Saved Card Options" : "Card Options") &&
++            enabled && hittable && foreground && menuCount == 0 && !sheet && alertCount == 0,
++            step + " needs a timely, unobstructed Options button with the expected state")
++    }
++
++    @MainActor
++    private func verifyOpenCard(_ trace: SavedTrace, _ step: String) throws {
++        let start = ContinuousClock.now
++        let remove = app.buttons["saved-card-toggle"]
++        let share = app.buttons["saved-card-share"]
++        let action = try remove.snapshot()
++        let sharing = try share.snapshot()
++        let canRemove = remove.isHittable
++        let canShare = share.isHittable
++        let sheet = app.otherElements["ActivityListView"].exists
++        let value = action.value as? String
++        let end = ContinuousClock.now
++        let deadline = start + .seconds(5)
++        try trace.log(step, start, end, [
++            "remove": action.label, "value": value ?? "<missing>", "share": sharing.label,
++            "removeReady": action.isEnabled && canRemove, "shareReady": sharing.isEnabled && canShare,
++            "x": action.frame.minX, "y": action.frame.minY, "w": action.frame.width,
++            "h": action.frame.height, "sheet": sheet
++        ], deadline: deadline)
++        try requireSavedControl(end < deadline && action.identifier == "saved-card-toggle" &&
++            action.elementType == .button && action.label == "Remove from Saved Cards" &&
++            action.frame.height >= 44 && action.frame.width > 0 && value == "Saved" &&
++            sharing.identifier == "saved-card-share" && sharing.elementType == .button &&
++            sharing.label == "Share Saved Card" && sharing.isEnabled && action.isEnabled &&
++            canShare && canRemove && !sheet, step + " requires both real, actionable menu items")
++    }
++
++    @MainActor
++    private func openControlCard(_ trace: SavedTrace) throws {
++        let save = app.buttons["daily-card-options"]
++        try requireSavedControl(save.waitForExistence(timeout: 10), "Missing Today")
++        try requireSavedControl(save.value as? String == "Not saved", "Expected clean Today")
++        let originalQuote = app.descendants(matching: .any)["daily-card-quote"].firstMatch.label
++        let originalVibe = app.descendants(matching: .any)["daily-card-vibe"].firstMatch.label
++        try requireSavedControl(!originalQuote.isEmpty && !originalVibe.isEmpty, "Missing card identity")
++        let start = ContinuousClock.now
++        app.toggleDailyCardSave()
++        try requireSavedControl(waitForValue(save, "Saved"), "Initial save failed")
++        capture("01 Today saved")
++        app.terminate()
++        app.launch()
++        let list = app.buttons["open-saved-cards"]
++        try requireSavedControl(list.waitForExistence(timeout: 10) && list.isHittable, "No Saved Cards")
++        list.tap()
++        let rows = app.buttons.matching(identifier: "saved-card-row")
++        let row = rows.matching(NSPredicate(format: "label == %@", originalQuote)).element
++        try requireSavedControl(row.waitForExistence(timeout: 10), "Original card absent")
++        let count = rows.count
++        try requireSavedControl(count == 1 && row.isHittable, "Expected just the original card")
++        capture("02 Saved Cards on this device")
++        row.tap()
++        let options = app.buttons["saved-card-options"]
++        try requireSavedControl(options.waitForExistence(timeout: 10) && waitForOptionsValue("Saved"),
++                                "Reopened card is not saved")
++        swipeSavedContent()
++        let quote = app.descendants(matching: .any)["saved-card-quote"].firstMatch
++        let vibe = app.descendants(matching: .any)["saved-card-vibe"].firstMatch
++        try requireSavedControl(app.otherElements["saved-card-quote"].exists ||
++                                app.staticTexts["saved-card-quote"].exists, "No readable quote")
++        let sameQuote = quote.label == originalQuote
++        let sameVibe = vibe.label == originalVibe
++        try trace.log("persisted", start, .now, ["rows": count, "sameQuote": sameQuote, "sameVibe": sameVibe])
++        try requireSavedControl(sameQuote && sameVibe, "Saved card changed across relaunch")
++        capture("03 Reopened original full card")
++        try verifyClosedCard(trace, "beforeMenu", saved: true)
++        options.tap()
++        let share = app.buttons["saved-card-share"]
++        try requireSavedControl(share.waitForExistence(timeout: 5), "Share action absent")
++        try requireSavedControl(app.buttons["saved-card-toggle"].waitForExistence(timeout: 5), "Remove absent")
++        recordShareAccessibilityBounds(share)
++        capture("03 Saved card actions menu")
++        try verifyOpenCard(trace, "menuReady")
++    }
++
++    @MainActor
++    private func requireEmptyCollection(_ trace: SavedTrace, _ step: String) throws {
++        // This marker exists only when the model is loaded and records.isEmpty.
++        let start = ContinuousClock.now
++        let deadline = start + .seconds(5)
++        let empty = app.staticTexts["saved-cards-empty"]
++        try requireSavedControl(empty.waitForExistence(timeout: 5), "Missing loaded empty state")
++        let marker = try empty.snapshot()
++        let count = app.buttons.matching(identifier: "saved-card-row").count
++        let end = ContinuousClock.now
++        try trace.log(step, start, end, ["marker": marker.identifier, "label": marker.label,
++                                        "rows": count], deadline: deadline)
++        try requireSavedControl(end < deadline && marker.identifier == "saved-cards-empty" &&
++            marker.label == "Save a card to come back to it." && count == 0,
++            step + " did not prove a loaded, empty collection")
++        capture(step)
++    }
++
++    @MainActor
++    func testControlActualRemoval() throws {
++        let trace = SavedTrace("removal")
++        try openControlCard(trace)
++        let removeIdentifier = "saved-card-toggle"
++        let remove = app.buttons[removeIdentifier]
++        let action = ContinuousClock.now
++        remove.tap()
++        let start = ContinuousClock.now
++        let deadline = start + .seconds(5)
++        let observed = savedStateAfterDismissal(before: deadline)
++        let end = ContinuousClock.now
++        try trace.log("remove", action, start, ["target": removeIdentifier])
++        try trace.log("removed", start, end, ["result": observed.map { $0 as Any } ?? NSNull()], deadline: deadline)
++        try requireSavedControl(observed == false && end < deadline, "Missing timely removed state")
++        try verifyClosedCard(trace, "removedVisible", saved: false, before: deadline)
++        try requireSavedControl(app.navigationBars["Card"].exists, "Removal did not change the detail title")
++        capture("Removed detail before fallback")
++
++        // The recorded Bool must also agree with a real timeout in the native session.
++        let fallback = ContinuousClock.now
++        let found = waitForOptionsValue("Saved")
++        let returned = ContinuousClock.now
++        try trace.log("fallback", fallback, returned, ["foundSaved": found], deadline: fallback + .seconds(10))
++        try requireSavedControl(!found && returned >= fallback + .seconds(10), "Incomplete negative value wait")
++        try verifyClosedCard(trace, "stillRemoved", saved: false)
++        capture("Removed card never becomes Saved")
++
++        let back = app.navigationBars.buttons.element(boundBy: 0)
++        try requireSavedControl(back.isHittable, "No navigation back to the collection")
++        back.tap()
++        try requireEmptyCollection(trace, "Empty after removal")
++        app.terminate()
++        app.launch()
++        let list = app.buttons["open-saved-cards"]
++        try requireSavedControl(list.waitForExistence(timeout: 10) && list.isHittable, "No collection after restart")
++        list.tap()
++        try requireEmptyCollection(trace, "Empty after relaunch")
++        add(try trace.attachment())
++    }
++
++    @MainActor
++    func testControlOpenAndExpiredMenu() async throws {
++        let trace = SavedTrace("menu")
++        try openControlCard(trace)
++        let clock = ContinuousClock()
++        let start = clock.now
++        let deadline = start + .seconds(5)
++        let blocked = savedStateAfterDismissal(before: deadline)
++        let end = clock.now
++        try trace.log("open", start, end, ["result": blocked.map { $0 as Any } ?? NSNull()], deadline: deadline)
++        try requireSavedControl(blocked == nil && end < deadline, "Open menu accepted or returned late")
++        // Negative controls only. No action, retry or extension of an observation.
++        try await clock.sleep(until: deadline)
++        let held = clock.now
++        try trace.log("openHold", end, held, [:], deadline: deadline)
++        try requireSavedControl(held >= deadline, "Interrupted open interval")
++        try verifyOpenCard(trace, "stillOpen")
++        capture("Untouched menu open")
++
++        let action = clock.now
++        tapOutsideOptions()
++        let closed = clock.now
++        let limit = closed + .seconds(5)
++        let timely = savedStateAfterDismissal(before: limit)
++        let returned = clock.now
++        try trace.log("outside", action, closed, ["x": 0.05, "y": 0.7])
++        try trace.log("closed", closed, returned, ["result": timely.map { $0 as Any } ?? NSNull()], deadline: limit)
++        try requireSavedControl(timely == true && returned < limit, "Missing timely closed state")
++        try verifyClosedCard(trace, "closedVisible", saved: true, before: limit)
++        let verified = clock.now
++        try requireSavedControl(verified < limit, "Unproved state before expiry")
++        try await clock.sleep(until: limit)
++        let lateStart = clock.now
++        let expired = savedStateAfterDismissal(before: limit)
++        let finish = clock.now
++        try trace.log("closedHold", verified, lateStart, [:], deadline: limit)
++        try trace.log("expired", lateStart, finish, ["result": expired.map { $0 as Any } ?? NSNull()], deadline: limit)
++        try requireSavedControl(lateStart >= limit && expired == nil &&
++            finish < lateStart + .seconds(5), "Expired result accepted or unobservable")
++        try verifyClosedCard(trace, "afterExpiry", saved: true, before: lateStart + .seconds(5))
++        capture("Closed and still saved after deadline")
++        add(try trace.attachment())
++    }
++
+     func testSaveRelaunchReopenShareRemoveAndConfirmedClear() {
+         let save = app.buttons["daily-card-options"]
+         XCTAssertTrue(save.waitForExistence(timeout: 10))
+diff --git a/DailyWhiskersUITests/StillnessModeTests.swift b/DailyWhiskersUITests/StillnessModeTests.swift
+index 1c452b4..f1b9d2e 100644
+--- a/DailyWhiskersUITests/StillnessModeTests.swift
++++ b/DailyWhiskersUITests/StillnessModeTests.swift
+@@ -120,6 +120,41 @@ final class StillnessModeTests: XCTestCase {
+         assertAnimatedBackground("App-off motion resumes after relaunch")
+     }
+
++    @MainActor
++    func testControlUntouchedAndLateSwitch() async throws {
++        openSettings()
++        let toggle = app.switches["stillness-toggle"]
++        let child = toggle.switches.firstMatch
++        let clock = ContinuousClock()
++        for value in ["0","1"] {
++            if value == "1" { setStillness(true) }
++            let wrong = value == "0" ? "1" : "0"
++            XCTAssertEqual(toggle.value as? String,value)
++            XCTAssertEqual(child.value as? String,value)
++            let start = clock.now
++            let deadline = start + .seconds(5)
++            let opposite = stillnessMatches(toggle,expected:wrong,before:deadline)
++            let first = clock.now
++            XCTAssertFalse(opposite)
++            XCTAssertLessThan(first,deadline)
++            let correct = stillnessMatches(toggle,expected:value,before:deadline)
++            XCTAssertTrue(correct)
++            let confirmed = clock.now
++            XCTAssertLessThan(confirmed,deadline)
++            // Fixed hold measures unchanged state only. No press or polling in the window.
++            try await clock.sleep(until:deadline)
++            let after = clock.now
++            XCTAssertGreaterThanOrEqual(after,deadline)
++            let late = stillnessMatches(toggle,expected:value,before:deadline)
++            let completed = clock.now
++            XCTAssertFalse(late)
++            XCTAssertEqual(toggle.value as? String,value)
++            XCTAssertEqual(child.value as? String,value)
++            print("DW149RC still state=\(value) opposite=\(opposite) timely=\(correct) wrongDuration=\(start.duration(to:first)) confirmed=\(start.duration(to:confirmed)) unchanged=\(start.duration(to:after)) late=\(late) elapsed=\(start.duration(to:completed))")
++            capture("Unchanged switch "+value)
++        }
++    }
++
+     func testAppPreferenceLiveChangesAndMotionResumption() {
+         openSettings()
+         XCTAssertEqual(app.switches["stillness-toggle"].value as? String, "0")
